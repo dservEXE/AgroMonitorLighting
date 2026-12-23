@@ -21,6 +21,8 @@ for f in order:
         missing.append(f)
         parts.append('# СЕКЦИЯ ' + f + ' НЕ НАЙДЕНА')
 for a in sorted(glob.glob('report/appendix/*.md')):
+    if a.endswith('_h.md'):
+        continue
     parts.append(open(a, encoding='utf-8').read())
 open('report_final.md', 'w', encoding='utf-8').write(chr(10).join(parts))
 print('report_final.md собран; секций:', len(order)+len(glob.glob('report/appendix/*.md')), '; пропущено:', missing)
