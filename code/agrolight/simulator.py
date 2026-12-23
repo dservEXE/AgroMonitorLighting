@@ -72,6 +72,8 @@ class PigScene:
         self.e_led_max = self.k_lx_per_lm * self.flux_lm  # 118.7 лк
         self.base_rng = np.random.default_rng(seed)
         self.noise_rng = np.random.default_rng(seed + 7)
+        self.tex_rng = np.random.default_rng(seed + 3)
+        self.tex = 1.0 + 0.04 * self.tex_rng.normal(0.0, 1.0, (HEIGHT, WIDTH))
         self.pigs = [dict(p) for p in PIGS]
         self._build_reflectance()
         self._build_daylight_profiles()
@@ -100,7 +102,7 @@ class PigScene:
 
     def _build_reflectance(self):
         '''Карта коэффициентов отражения по каналам (H, W, 3).'''
-        tex = 1.0 + 0.04 * self.base_rng.normal(0.0, 1.0, (HEIGHT, WIDTH))
+        tex = self.tex
         rho = np.repeat(RHO_FLOOR[None, None, :], HEIGHT, axis=0)
         rho = np.repeat(rho, WIDTH, axis=1) * tex[:, :, None]
         for pig in self.pigs:
@@ -156,6 +158,34 @@ class PigScene:
                 'id': pig['id'], 'label': 'pig', 'mask': mask,
                 'bbox': bbox_of(mask), 'polygon': self.pig_polygon(pig),
             })
+
+    # --------------------------------------------------- движение свиней
+
+    def step_motion(self, dt):
+        '''Перемещение свиней по станку, секунды (сценарная модель движения).'''
+        if not hasattr(self, 'pig_headings'):
+            self.pig_headings = [float(self.base_rng.uniform(0.0, 2.0 * np.pi)) for _ in self.pigs]
+            self.pig_speeds = [float(self.base_rng.uniform(20.0, 55.0)) for _ in self.pigs]  # px/с
+            self.pig_pause = [0 for _ in self.pigs]
+        for i, pig in enumerate(self.pigs):
+            if self.pig_pause[i] > 0:
+                self.pig_pause[i] -= 1
+                continue
+            if self.base_rng.random() < 0.02:
+                self.pig_pause[i] = int(self.base_rng.integers(3, 10))
+                continue
+            self.pig_headings[i] += float(self.base_rng.normal(0.0, 0.25))
+            v = self.pig_speeds[i]
+            pig['cx'] += v * np.cos(self.pig_headings[i]) * dt
+            pig['cy'] += v * np.sin(self.pig_headings[i]) * dt
+            if pig['cx'] < 55.0 or pig['cx'] > 585.0:
+                self.pig_headings[i] = np.pi - self.pig_headings[i]
+                pig['cx'] = float(np.clip(pig['cx'], 55.0, 585.0))
+            if pig['cy'] < 60.0 or pig['cy'] > 400.0:
+                self.pig_headings[i] = -self.pig_headings[i]
+                pig['cy'] = float(np.clip(pig['cy'], 60.0, 400.0))
+        self._build_reflectance()
+        self._build_gt()
 
     # ------------------------------------------------------------ физика
 
