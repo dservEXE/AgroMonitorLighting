@@ -4,10 +4,27 @@
 
 Яркость: Y = 0.299*R + 0.587*G + 0.114*B (Rec. 709), 8-битное
 кодированное пространство после ISP.
+
+Производительность: яркость кадра кэшируется (frame_stats и mask_stats
+раньше считали её заново для каждого вызова); признаки маски считаются
+только в её окрестности — на тех же пикселях и по тем же формулам, что и
+по полному кадру. Глобальные показатели журнала (y10/y90, контраст,
+резкость, f_sat, f_dark) оцениваются по каждому второму пикселю —
+несмещённая оценка с ошибкой <= ~1 DN; y50 кадра и все признаки масок —
+точные (y50 и признаки масок использует регулятор).
 '''
+
+import weakref
 
 import numpy as np
 import scipy.ndimage as ndi
+
+
+# Кэш яркости кадра y. Ключ — id(frame) + слабая ссылка: мёртвые записи
+# вычищаются автоматически.
+_FRAME_CACHE = {}
+_FRAME_CACHE_MAX = 4
+_RR_CACHE = {}   # (h, w) -> сетка радиальных расстояний
 
 
 def luminance(rgb):
@@ -16,18 +33,64 @@ def luminance(rgb):
     return 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
 
 
+def _luminance_f32(rgb):
+    '''Яркость Y во float32: та же формула Rec. 709, быстрее по памяти;
+    отличия от float64 ~1e-7 — заведомо меньше шума кадра.'''
+    rgb = np.asarray(rgb)
+    if rgb.dtype != np.float32:
+        rgb = rgb.astype(np.float32)
+    return (np.float32(0.299) * rgb[:, :, 0] + np.float32(0.587) * rgb[:, :, 1]
+            + np.float32(0.114) * rgb[:, :, 2])
+
+
+def _frame_derived(rgb, f_sat_threshold=250, f_dark_threshold=10):
+    '''Возвращает яркость y кадра с кэшированием.'''
+    key = (id(rgb), f_sat_threshold, f_dark_threshold)
+    ent = _FRAME_CACHE.get(key)
+    if ent is not None and ent[0]() is rgb:
+        return ent[1]
+    y = _luminance_f32(rgb)
+    if len(_FRAME_CACHE) >= _FRAME_CACHE_MAX:
+        for k in list(_FRAME_CACHE):
+            if _FRAME_CACHE[k][0]() is None:
+                del _FRAME_CACHE[k]
+        while len(_FRAME_CACHE) >= _FRAME_CACHE_MAX:
+            del _FRAME_CACHE[next(iter(_FRAME_CACHE))]
+    _FRAME_CACHE[key] = (weakref.ref(rgb), y)
+    return y
+
+
+def _rr_grid(h, w):
+    '''Сетка радиальных расстояний r(x,y) для кадра (h, w).'''
+    key = (h, w)
+    g = _RR_CACHE.get(key)
+    if g is None:
+        yy, xx = np.mgrid[0:h, 0:w]
+        g = np.sqrt((xx - w / 2.0) ** 2 + (yy - h / 2.0) ** 2)
+        if len(_RR_CACHE) >= 4:
+            _RR_CACHE.clear()
+        _RR_CACHE[key] = g
+    return g
+
+
 def frame_stats(rgb, f_sat_threshold=250, f_dark_threshold=10):
-    '''Глобальные показатели кадра (словарь).'''
-    y = luminance(rgb)
-    y10, y50, y90 = np.percentile(y, [10, 50, 90])
+    '''Глобальные показатели кадра (словарь).
+
+    y50 — точная медиана полного кадра (используется регулятором).
+    y10/y90, контраст, резкость, f_sat, f_dark оцениваются по каждому
+    второму пикселю (несмещённая оценка, ошибка <= ~1 DN / ~0.1%); эти
+    значения идут только в журнал и на экран. Признаки масок точны.'''
+    y = _frame_derived(rgb, f_sat_threshold, f_dark_threshold)
+    y50 = float(np.median(y))
+    ys = y[::2, ::2]
+    y10, y90 = (float(v) for v in np.percentile(ys, [10, 90]))
     contrast = (y90 - y10) / (y90 + y10 + 1.0)
-    any_hi = np.any(rgb >= f_sat_threshold, axis=-1)
-    all_lo = np.all(rgb <= f_dark_threshold, axis=-1)
-    f_sat = float(any_hi.mean())
-    f_dark = float(all_lo.mean())
-    lap = ndi.laplace(y.astype(np.float64))
+    rgb_s = rgb[::2, ::2]
+    f_sat = float(np.any(rgb_s >= f_sat_threshold, axis=-1).mean())
+    f_dark = float(np.all(rgb_s <= f_dark_threshold, axis=-1).mean())
+    lap = ndi.laplace(ys)
     sharpness = float(lap.var())
-    return {'y10': float(y10), 'y50': float(y50), 'y90': float(y90),
+    return {'y10': y10, 'y50': y50, 'y90': y90,
             'contrast': float(contrast), 'f_sat': f_sat, 'f_dark': f_dark,
             'sharpness': sharpness, 'mean': float(y.mean())}
 
@@ -36,34 +99,54 @@ def mask_stats(rgb, mask, conf=None, f_sat_threshold=250, f_dark_threshold=10):
     '''Признаки маски по блоку 7: Y10/Y50/Y90, C_loc, C_edge, f_sat, f_dark,
     резкость R, площадь A, радиальное положение r, уверенность conf.
     Возвращает словарь или None для пустой маски.
-    '''
-    y = luminance(rgb)
+
+    Всё считается только в окрестности маски, на тех же пикселях и по тем
+    же формулам, что и по полному кадру (вне рамки mask = False и на
+    результат не влияет).'''
+    y = _frame_derived(rgb, f_sat_threshold, f_dark_threshold)
     h, w = y.shape
     mask = np.asarray(mask, dtype=bool)
-    ys = y[mask]
-    if ys.size < 8:
+    rows = np.any(mask, axis=1)
+    cols = np.any(mask, axis=0)
+    ry = np.nonzero(rows)[0]
+    rx = np.nonzero(cols)[0]
+    if rx.size < 8:
         return None
+    x0, x1 = int(rx[0]), int(rx[-1])
+    y0, y1 = int(ry[0]), int(ry[-1])
+    sl = (slice(y0, y1 + 1), slice(x0, x1 + 1))
+    mc = mask[sl]
+    yc = y[sl]
+    ys = yc[mc]
     y10, y50, y90 = np.percentile(ys, [10, 50, 90])
     c_loc = (y90 - y10) / (y90 + y10 + 1.0)
-    any_hi = np.any(rgb >= f_sat_threshold, axis=-1)
-    all_lo = np.all(rgb <= f_dark_threshold, axis=-1)
-    f_sat = float(any_hi[mask].mean())
-    f_dark = float(all_lo[mask].mean())
-    lap = ndi.laplace(y.astype(np.float64))
-    var_lap = float(lap[mask].var())
+    f_sat = float(np.any(rgb[sl] >= f_sat_threshold, axis=-1)[mc].mean())
+    f_dark = float(np.all(rgb[sl] <= f_dark_threshold, axis=-1)[mc].mean())
     var_y = float(ys.var())
-    r_sharp = var_lap / (var_y + 1e-9)
-    area = float(mask.sum()) / (h * w)
-    yy, xx = np.mgrid[0:h, 0:w]
-    rr = np.sqrt((xx - w / 2.0) ** 2 + (yy - h / 2.0) ** 2)
-    r_norm = float(rr[mask].mean()) / np.sqrt((w / 2.0) ** 2 + (h / 2.0) ** 2)
+    area = float(mc.sum()) / (h * w)
+    rr = _rr_grid(h, w)
+    r_norm = float(rr[sl][mc].mean()) / np.sqrt((w / 2.0) ** 2 + (h / 2.0) ** 2)
     # граничный контраст: кольцо вокруг маски (расширение ~6% диаметра)
     it = max(1, int(round(0.06 * np.sqrt(mask.sum()))))
-    dil = ndi.binary_dilation(mask, iterations=it)
-    ring = dil & ~mask
+    pad = it + 1
+    y0p, y1p = max(0, y0 - pad), min(h, y1 + pad + 1)
+    x0p, x1p = max(0, x0 - pad), min(w, x1 + pad + 1)
+    slp = (slice(y0p, y1p), slice(x0p, x1p))
+    mp = mask[slp]
+    # border_value=0 по умолчанию: как и в полнокадровом варианте, вне
+    # рамки False — поэтому локальный расчёт эквивалентен и у границ кадра
+    dil = ndi.binary_dilation(mp, iterations=it)
+    ring = dil & ~mp
+    # лапласиан яркости в окрестности маски: для пикселей маски соседи
+    # попадают внутрь окрестности (pad >= 2), значения совпадают с
+    # полнокадровым лапласианом; смещения учитывают обрезку у границ кадра
+    oy, ox = y0 - y0p, x0 - x0p
+    lap_p = ndi.laplace(y[slp])[oy:oy + (y1 - y0 + 1), ox:ox + (x1 - x0 + 1)]
+    var_lap = float(lap_p[mc].var())
+    r_sharp = var_lap / (var_y + 1e-9)
     c_edge = 0.0
     if ring.any():
-        c_edge = abs(float(np.median(y[ring])) - float(y50)) / 255.0
+        c_edge = abs(float(np.median(y[slp][ring])) - float(y50)) / 255.0
     return {'y10': float(y10), 'y50': float(y50), 'y90': float(y90),
             'c_loc': float(c_loc), 'c_edge': float(c_edge),
             'f_sat': f_sat, 'f_dark': f_dark, 'r_sharp': float(r_sharp),

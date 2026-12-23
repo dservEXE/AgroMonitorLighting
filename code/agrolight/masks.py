@@ -31,11 +31,23 @@ import matplotlib.path as mpath
 
 def polygon_mask(polygon, height, width):
     '''Строит логическую маску по многоугольнику.'''
-    yy, xx = np.mgrid[0:height, 0:width]
+    poly = np.asarray(polygon, dtype=float)
+    x0 = max(0, int(np.floor(poly[:, 0].min())))
+    x1 = min(width, int(np.ceil(poly[:, 0].max())) + 1)
+    y0 = max(0, int(np.floor(poly[:, 1].min())))
+    y1 = min(height, int(np.ceil(poly[:, 1].max())) + 1)
+    if x0 >= x1 or y0 >= y1:
+        return np.zeros((height, width), dtype=bool)
+    # contains_points считается только в рамке многоугольника, затем
+    # локальная маска вставляется в полную через срезы (та же математика,
+    # вне рамки contains_points всё равно даёт False)
+    yy, xx = np.mgrid[y0:y1, x0:x1]
     pts = np.vstack([xx.ravel(), yy.ravel()]).T
-    path = mpath.Path(np.asarray(polygon, dtype=float))
+    path = mpath.Path(poly)
     inside = path.contains_points(pts)
-    return inside.reshape(height, width)
+    mask = np.zeros((height, width), dtype=bool)
+    mask[y0:y1, x0:x1] = inside.reshape(y1 - y0, x1 - x0)
+    return mask
 
 
 def bbox_of(mask):
