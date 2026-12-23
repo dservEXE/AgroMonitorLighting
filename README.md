@@ -54,3 +54,29 @@ cd .. && .venv/bin/python code/merge_report.py && /Users/akim/.dsh/dsh-runtimes/
 - Имитационные результаты не являются результатами натурных экспериментов (натурные данные по договору в материалах отсутствуют).
 - Расчётные люксы, проценты и скорости не являются нормами для животных и настройками для фермы.
 - Безопасные пределы светового воздействия на свиней должны быть установлены профильными специалистами.
+
+## Сборка .exe и .dmg через GitHub Actions
+
+Репозиторий подготовлен: spec-файл AgroLight.spec, requirements.txt, workflow .github/workflows/build.yml, GUI-стенд code/agrolight/gui.py (tkinter, без реального оборудования).
+
+Workflow собирает на каждом push тега v*:
+- Windows: AgroMonitorLighting.exe (артефакт AgroLight-win64.zip);
+- macOS: AgroMonitorLighting.app внутри AgroLight-macos.dmg.
+
+### Подключение вашего GitHub
+
+1. Создайте на github.com пустой репозиторий (например, AgroMonitorLighting), приватный или публичный.
+2. На этом компьютере выполните:
+```bash
+cd /Users/akim/Documents/deepseek-harness/default-workspace/AgroMonitor_lighting_study
+git remote add origin https://github.com/ВАШ_ЛОГИН/AgroMonitorLighting.git
+git push -u origin main
+git tag v0.1.0 && git push origin v0.1.0
+```
+3. Сборка запустится автоматически (тег v0.1.0). Скачать exe/dmg: вкладка Actions -> последний прогон -> Artifacts.
+
+Запуск готовых приложений:
+- Windows: распаковать zip, запустить AgroMonitorLighting.exe (SmartScreen может предупредить — «Подробнее -> Выполнить в любом случае»).
+- macOS: открыть dmg, перетащить AgroMonitorLighting.app в Applications; при первом запуске правый клик по приложению -> «Открыть» (приложение без подписи Apple).
+
+В демо-окне: выбор сценария (слабое равномерное / неравномерное освещение), ручной/автоматический режим, пределы регулирования, шаг/цикл, плавное гашение, метрики и журнал. Сцена синтетическая — реальное оборудование не требуется.
