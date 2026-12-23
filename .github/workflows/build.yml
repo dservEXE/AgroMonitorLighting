@@ -1,0 +1,43 @@
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Зависимости
+        run: pip install -r requirements.txt pyinstaller
+      - name: Сборка PyInstaller
+        run: pyinstaller AgroLight.spec --noconfirm
+      - name: Упаковка Windows (exe -> zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path dist/AgroMonitorLighting.exe -DestinationPath AgroLight-win64.zip
+      - name: Упаковка macOS (app -> dmg)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dmg-root
+          cp -R dist/AgroMonitorLighting.app dmg-root/
+          ln -s /Applications dmg-root/Applications
+          hdiutil create -volname AgroMonitorLighting -srcfolder dmg-root -ov -format UDZO AgroLight-macos.dmg
+      - name: Артефакты
+        uses: actions/upload-artifact@v4
+        with:
+          name: AgroLight-${{ runner.os }}
+          path: |
+            AgroLight-win64.zip
+            AgroLight-macos.dmg
+          if-no-files-found: ignore

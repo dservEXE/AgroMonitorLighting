@@ -1,0 +1,104 @@
+# Конфигурация модуля адаптивного управления подсветкой «АгроМонитор»
+# Прототип v0.1.0-20261223, договор № 43-26-НЦМУ.
+# ВСЕ числовые параметры — сценарные стартовые значения, не нормы.
+
+version: v0.1.0-20261223
+seed: 20261223
+
+source:
+  type: frames              # frames (каталог кадров, основной стенд) | rtsp | video
+  rtsp_url: rtsp://192.168.1.100:8554/rgb   # RGB-поток cam-module (MediaMTX)
+  frames_dir: experiments/demo/frames/s1_weak_const   # путь от корня исследования
+  video_path: null          # путь к видеофайлу при type: video
+  fps: 15                   # частота кадров контура управления
+  frame_loss_probability: 0.0   # имитация потери кадра (0..1), для отладки
+
+camera:
+  ae_lock: true             # экспозиция и баланс белого фиксируются на цикл
+
+analysis:
+  y_weights: [0.299, 0.587, 0.114]   # Y = 0.299R + 0.587G + 0.114B (Rec. 709)
+  f_sat_threshold: 250      # пересвет: любой канал >= 250
+  f_dark_threshold: 10      # тень: все каналы <= 10
+  qi:                       # индекс качества маски Qi (блок 7)
+    y_star: 128
+    sigma_y: 40
+    c0: 0.15
+    t_edge: 0.2
+    p: 2
+    r0: 0.5
+    a_min: 0.02
+    a_hi: 0.5
+    a_max: 0.8
+    q: 4
+    conf_min: 0.3
+    q_star: 0.7
+    weights: {s_Y: 0.18, s_Cloc: 0.10, s_Cedge: 0.12, s_sat: 0.16, s_dark: 0.12, s_R: 0.10, s_A: 0.10, s_r: 0.06, s_conf: 0.06}
+
+control:
+  mode: auto                # режим по умолчанию: manual | auto
+  manual:
+    intensity: 0.5          # интенсивность в ручном режиме (0..1)
+  auto:
+    u_min: 0.0              # нижний предел регулирования (ТЗ 4.1)
+    u_max: 0.8              # верхний предел регулирования (ТЗ 4.1, сценарно)
+    target_y50_min: 100     # целевой диапазон медианной яркости маски, DN
+    target_y50_max: 220
+    f_sat_hard: 0.03        # жёсткий порог доли пересвета в маске
+    y50_sat_cap: 130        # верхняя граница Y50 маски при срабатывании f_sat_hard
+    hysteresis_u: 0.025     # гистерезис команды (зона нечувствительности)
+    ewma_u: 0.4             # сглаживание целевой интенсивности
+    m0: 80                  # стартовая оценка чувствительности dY50/du, DN
+    est_alpha_a: 0.15        # EWMA-сглаживание оценки фоновой яркости a
+    est_alpha_m: 0.5         # EWMA-сглаживание секущей оценки m
+    est_m_min: 10            # границы допустимых оценок m, DN на единицу u
+    est_m_max: 300
+    est_secant_min_u: 0.05   # минимальная команда для обновления секущей m
+    est_max_age_frames: 15   # хранение оценки невидимой маски, кадров
+    rate_limit_per_s: 0.5   # ограничение скорости du/dt, 1/с
+    probe_step: 0.1         # шаг осторожного подъёма при тёмном/пустом кадре
+    probe_u_cap: 0.8
+    dark_frame_y50: 60      # порог «тёмного кадра» (глобальная медиана Y50)
+    probe_max: 30            # максимум тактов пробного подъёма подряд
+    probe_dark_offset: 5    # запас по Y50 для пробного подъёма
+    gentle_down_step: 0.02  # плавное снижение при «кадре без объектов»
+    loss_hold_s: 2.0        # удержание u при потере кадра, с
+    dim_on_loss_per_s: 0.2  # скорость плавного гашения по сторожевому таймеру
+
+transition:
+  profile: quintic          # linear | cosine | cubic | quintic | exponential
+  t_ramp_s: 1.0             # длительность рампы, с
+  dt_s: 0.05                # шаг дискретизации профиля рампы
+
+light:
+  driver: sim               # sim | modbus | serial (заглушки без реального порта)
+  sim:
+    k_lx_per_lm: 0.1187     # k = E_центр/Ф (блок 4), лк/лм
+    luminous_flux_lm: 1000  # поток кольцевого светильника, лм (сценарно)
+    height_m: 2.0           # высота модуля над полом, м
+  modbus:
+    port: /dev/ttyUSB0      # порт RS-485 (USB-UART адаптер)
+    baudrate: 9600
+    slave: 16               # адрес контроллера 0x10
+    function_code: 6        # функция 0x06 — запись одного регистра
+    register: 40001         # регистр интенсивности
+    scale: 1000             # uint16 = round(u * scale)
+  serial:
+    port: /dev/ttyUSB0
+    baudrate: 9600
+
+masks:
+  source: synthetic         # synthetic | files (JSON-разметка) | subprocess (YOLO11)
+  files_dir: null           # каталог JSON-файлов масок при source: files
+  subprocess_cmd: null      # команда внешнего детектора при source: subprocess
+
+logger:
+  path: log_agrolight.csv
+  separator: ;
+
+demo:
+  n_frames: 60              # кадров в серии
+  n_warmup: 20              # кадров установления режима (в расчёт не входят)
+  seed: 20261223
+  out_dir: experiments/demo
+  p_max_w: 100              # сценарная мощность светильника для оценки энергии

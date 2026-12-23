@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+dmg-root/
+*.dmg
+*.zip
+experiments/demo/frames/
+inputs/
+tables/
+plots/
+blocks/
+references/
+*.docx
+*.pdf
+.DS_Store

@@ -1,0 +1,9 @@
+scenario,u,feasible_all,n_good,n_total,status
+1,0.2000,False,1,2,partial
+2,0.5000,True,2,2,ok_all
+3,0.7111,True,5,5,ok_all
+4,0.0000,True,4,4,ok_all
+5,0.4667,False,3,5,partial
+6,0.0000,False,0,3,ambient_violation
+7,0.4000,True,3,3,ok_all
+8,0.0000,False,1,4,partial
