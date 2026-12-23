@@ -74,9 +74,11 @@ class PigScene:
         self.noise_rng = np.random.default_rng(seed + 7)
         self.pigs = [dict(p) for p in PIGS]
         self._build_reflectance()
-        self._build_ambient()
+        self._build_daylight_profiles()
         self._build_falloff()
         self._build_gt()
+        # уровни по умолчанию воспроизводят прежние сценарии стенда
+        self.set_daylight(20.0 if scenario == 'weak_uniform' else 150.0)
 
     # ---------------------------------------------------------- геометрия
 
@@ -118,15 +120,24 @@ class PigScene:
             rho[py - 20:py + 8, px - 4:px + 4, :] = RHO_FENCE[None, None, :]
         self.rho = np.clip(rho, 0.05, 1.0)
 
-    def _build_ambient(self):
-        '''Карта фоновой освещённости, лк.'''
+    def _build_daylight_profiles(self):
+        '''Пространственные профили естественного света (максимум = 1).'''
         yy, xx = np.mgrid[0:HEIGHT, 0:WIDTH]
-        if self.scenario == 'weak_uniform':
-            self.ambient = np.full((HEIGHT, WIDTH), 20.0)
-        else:
-            spot = 145.0 * np.exp(-((xx - 150.0) ** 2) / (2.0 * 85.0 ** 2)
-                                  - ((yy - 140.0) ** 2) / (2.0 * 130.0 ** 2))
-            self.ambient = 5.0 + spot  # тень 5 лк, пятно у окна до 150 лк
+        self.profile_weak = np.ones((HEIGHT, WIDTH), dtype=np.float64)
+        spot = np.exp(-((xx - 150.0) ** 2) / (2.0 * 85.0 ** 2)
+                      - ((yy - 140.0) ** 2) / (2.0 * 130.0 ** 2))
+        self.profile_nonuni = 0.03 + 0.97 * spot / float(spot.max())
+
+    def set_daylight(self, lux):
+        '''Задать уровень естественного света, лк (время суток/облачность).'''
+        self.daylight_lux = float(lux)
+        prof = self.profile_weak if self.scenario == 'weak_uniform' else self.profile_nonuni
+        self.ambient = float(lux) * prof
+
+    def set_flux(self, lumens):
+        '''Задать максимальный световой поток светильника, лм (модель LED).'''
+        self.flux_lm = float(lumens)
+        self.e_led_max = self.k_lx_per_lm * self.flux_lm
 
     def _build_falloff(self):
         '''Нормированный cos^4-профиль кольцевого светильника (1 в центре).'''
