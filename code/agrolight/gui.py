@@ -1039,18 +1039,46 @@ def run_selftest():
     # гарды ползунка времени
     _selftest_slider_guards()
 
-    # ---- демо-вольер: 12 свиней, движущаяся камера, окно 640x480
+    # ---- демо-вольер: 12 свиней (половина лежит), камера по периметру, оградка
     pen = BigPenScene(seed=20261223)
     frame = pen.render(0.3)
     assert frame.shape == (480, 640, 3) and frame.dtype == np.uint8
     assert len(pen.pigs) == 12 and len(pen.gt_masks) == 12
+    n_lie = sum(1 for pig in pen.pigs if pig.get('pose') == 'lie')
+    if n_lie < 6:
+        ok = False
+    print('вольер: лежащих свиней %d/12 (половина всегда лежит)' % n_lie)
     r0 = pen.camera_rect()
     for _ in range(30):
         pen.step_motion(CYCLE_MS / 1000.0)
     r1 = pen.camera_rect()
-    print('вольер: камера %s -> %s за 30 тактов' % (r0, r1))
+    print('вольер: камера %s -> %s за 30 тактов (периметр)' % (r0, r1))
     if r1 == r0:
         ok = False
+    # камера идёт по краю: верхний край — y0 == 0; проверяем все четыре края
+    edges_ok = False
+    from agrolight.simulator import MAP_WIDTH, MAP_HEIGHT, WINDOW_W, WINDOW_H, CAM_PERIM_SPEED_PX_S
+    sx = float(MAP_WIDTH - WINDOW_W)
+    sy = float(MAP_HEIGHT - WINDOW_H)
+    L = 2.0 * (sx + sy)
+    for t in (0.0, sx / CAM_PERIM_SPEED_PX_S * 1.01, (sx + sy) / CAM_PERIM_SPEED_PX_S * 1.01,
+              (2 * sx + sy) / CAM_PERIM_SPEED_PX_S * 1.01, L / CAM_PERIM_SPEED_PX_S * 0.99):
+        pen.t_cam = t
+        pen.camera_step(0.0)
+        x0, y0 = pen.camera_rect()
+        if (y0 == 0 or x0 == int(sx) or y0 == int(sy) or x0 == 0):
+            edges_ok = True
+    if not edges_ok:
+        ok = False
+    print('вольер: камера проходит по краям вольера —', 'OK' if edges_ok else 'FAIL')
+    # оградка видна: верхние пояса темнее соседних строк при камере на верхнем краю
+    pen.t_cam = 0.0
+    pen.camera_step(0.0)
+    fr = pen.render(0.3)
+    fence_ok = float(fr[56:68, 100:540].mean()) < float(fr[80:120, 100:540].mean())
+    if not fence_ok:
+        ok = False
+    print('вольер: оградка затемнена в кадре —', 'OK' if fence_ok else 'FAIL')
     e_pen0 = pen.illuminance_in_masks(0.0)
     e_pen7 = pen.illuminance_in_masks(0.7)
     for key in e_pen0:

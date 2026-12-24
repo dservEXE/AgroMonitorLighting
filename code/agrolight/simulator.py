@@ -244,6 +244,8 @@ class PigScene:
             self.pig_speeds = [float(self.base_rng.uniform(20.0, 55.0)) for _ in self.pigs]  # px/с
             self.pig_pause = [0 for _ in self.pigs]
         for i, pig in enumerate(self.pigs):
+            if pig.get('pose') == 'lie':
+                continue   # лежачие свиньи не двигаются
             if self.pig_pause[i] > 0:
                 self.pig_pause[i] -= 1
                 continue
@@ -328,7 +330,8 @@ class PigScene:
 
 MAP_WIDTH = 2400          # 24 м, масштаб 1 см/пиксель
 MAP_HEIGHT = 1200         # 12 м
-WINDOW_W = 640            # окно камеры
+WINDOW_W = 640
+CAM_PERIM_SPEED_PX_S = 8.0   # 8 см/с — медленный обход периметра вольера            # окно камеры
 WINDOW_H = 480
 CAM_SWEEP_S = 600.0           # полный проход камеры слева направо, с
 CAM_WIGGLE_PERIOD_S = 60.0    # период виляния маршрута (змейка), с
@@ -390,8 +393,14 @@ class BigPenScene:
             row = i // 4
             cx = 280.0 + col * 560.0 + float(self.base_rng.uniform(-70.0, 70.0))
             cy = 220.0 + row * 380.0 + float(self.base_rng.uniform(-50.0, 50.0))
+            # половина свиней всегда лежит: вытянутый эллипс, стоят на месте
+            lie = i >= n // 2
+            rx = tpl['rx'] * (1.9 if lie else 1.0)
+            ry = tpl['ry'] * (0.55 if lie else 1.0)
+            ang = float(self.base_rng.uniform(-0.15, 0.15)) if lie else tpl['angle']
             pigs.append({'id': 'pig_%d' % (i + 1), 'cx': cx, 'cy': cy,
-                         'rx': tpl['rx'], 'ry': tpl['ry'], 'angle': tpl['angle']})
+                         'rx': rx, 'ry': ry, 'angle': ang,
+                         'pose': 'lie' if lie else 'stand'})
         return pigs
 
     def _pig_region(self, pig):
@@ -492,12 +501,22 @@ class BigPenScene:
         Базовая продольная скорость <= ~4,4 см/с, поперечное виляние с
         периодом 60 с.'''
         self.t_cam += float(dt)
-        span = float(MAP_WIDTH - WINDOW_W - 80)
-        phase = (self.t_cam % (2.0 * CAM_SWEEP_S)) / (2.0 * CAM_SWEEP_S)
-        xf = 0.5 - 0.5 * np.cos(2.0 * np.pi * phase)   # 0 -> 1 -> 0
-        self._cam_x0 = 40.0 + xf * span
-        self._cam_y0 = (MAP_HEIGHT / 2.0 - WINDOW_H / 2.0
-                        + CAM_WIGGLE_AMP * np.sin(2.0 * np.pi * self.t_cam / CAM_WIGGLE_PERIOD_S))
+        sx = float(MAP_WIDTH - WINDOW_W)    # размах по x
+        sy = float(MAP_HEIGHT - WINDOW_H)   # размах по y
+        L = 2.0 * (sx + sy)
+        d = (self.t_cam * CAM_PERIM_SPEED_PX_S) % L
+        if d < sx:                                   # верхний край, слева направо
+            self._cam_x0 = d
+            self._cam_y0 = 0.0
+        elif d < sx + sy:                            # правый край, вниз
+            self._cam_x0 = sx
+            self._cam_y0 = d - sx
+        elif d < 2.0 * sx + sy:                      # нижний край, справа налево
+            self._cam_x0 = sx - (d - sx - sy)
+            self._cam_y0 = sy
+        else:                                        # левый край, вверх
+            self._cam_x0 = 0.0
+            self._cam_y0 = sy - (d - 2.0 * sx - sy)
 
     def camera_rect(self):
         '''Левый верхний угол окна камеры на карте, px: (x0, y0).'''
@@ -520,6 +539,8 @@ class BigPenScene:
                                for _ in self.pigs]
             self.pig_pause = [0 for _ in self.pigs]
         for i, pig in enumerate(self.pigs):
+            if pig.get('pose') == 'lie':
+                continue   # лежачие свиньи не двигаются
             if self.pig_pause[i] > 0:
                 self.pig_pause[i] -= 1
                 continue
@@ -629,6 +650,24 @@ class BigPenScene:
             yr = -(xs - cx)[None, :] * sa + (ys - cy)[:, None] * ca
             local = (xr / rx) ** 2 + (yr / ry) ** 2 <= np.float32(1.0)
             rho[by0 - y0:by1 - y0, bx0 - x0:bx1 - x0][local] = RHO_PIG
+        # оградка: затемнение поясов-рельсов и столбов (видно движение камеры по краю)
+        yy_g = np.arange(y0, y0 + WINDOW_H, dtype=np.int32)
+        xx_g = np.arange(x0, x0 + WINDOW_W, dtype=np.int32)
+        fence = np.zeros((WINDOW_H, WINDOW_W), dtype=bool)
+        for band in (56, 60, 64, 68):
+            fence |= (yy_g[:, None] == band) | (yy_g[:, None] == MAP_HEIGHT - band - 1)
+            fence |= (xx_g[None, :] == band) | (xx_g[None, :] == MAP_WIDTH - band - 1)
+        for px in range(60, MAP_WIDTH, 200):
+            fence |= ((xx_g[None, :] >= px - 4) & (xx_g[None, :] <= px + 4)
+                      & (yy_g[:, None] >= 56) & (yy_g[:, None] <= 68))
+            fence |= ((xx_g[None, :] >= px - 4) & (xx_g[None, :] <= px + 4)
+                      & (yy_g[:, None] >= MAP_HEIGHT - 68) & (yy_g[:, None] <= MAP_HEIGHT - 56))
+        for py in range(70, MAP_HEIGHT, 220):
+            fence |= ((yy_g[:, None] >= py - 4) & (yy_g[:, None] <= py + 4)
+                      & (xx_g[None, :] >= 56) & (xx_g[None, :] <= 68))
+            fence |= ((yy_g[:, None] >= py - 4) & (yy_g[:, None] <= py + 4)
+                      & (xx_g[None, :] >= MAP_WIDTH - 68) & (xx_g[None, :] <= MAP_WIDTH - 56))
+        rho[fence] *= np.float32(0.55)
         lin = e_map[:, :, None] * rho * SPECTRUM_REF32[None, None, :]
         idx = (lin * _GAMMA_LUT_STEP + np.float32(0.5)).astype(np.uint32)
         idx = np.minimum(idx, _GAMMA_LUT_N - 1)
@@ -646,9 +685,11 @@ class BigPenScene:
                     continue
                 gx, gy = px - x0, py - y0
                 gx0 = max(0, gx - 18)
-                gx1 = min(WINDOW_W, gx + 19)
+                gx1 = max(gx0, min(WINDOW_W, gx + 19))
                 gy0 = max(0, gy - 18)
-                gy1 = min(WINDOW_H, gy + 19)
+                gy1 = max(gy0, min(WINDOW_H, gy + 19))
+                if gx1 <= gx0 or gy1 <= gy0:
+                    continue
                 yy, xx = np.mgrid[gy0:gy1, gx0:gx1]
                 g = 150.0 * u * np.exp(-((xx - gx) ** 2 + (yy - gy) ** 2)
                                        / (2.0 * 5.0 ** 2))
