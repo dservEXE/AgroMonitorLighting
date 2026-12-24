@@ -121,13 +121,13 @@ DEFAULTS = {
     'seed': 20261223,
     'source': {
         'type': 'frames',
-        'rtsp_url': 'rtsp://192.168.1.100:8554/rgb',
+        'rtsp_url': 'rtsp://127.0.0.1:8554/agromonitor',
         'frames_dir': 'experiments/demo/frames/s1_weak_const',
         'video_path': None,
         'fps': 15,
         'frame_loss_probability': 0.0,
     },
-    'camera': {'ae_lock': True},
+    'camera': {'ae_lock': True, 'rtsp_url': 'rtsp://127.0.0.1:8554/agromonitor'},
     'analysis': {
         'y_weights': [0.299, 0.587, 0.114],
         'f_sat_threshold': 250,
@@ -165,14 +165,14 @@ DEFAULTS = {
     },
     'transition': {'profile': 'quintic', 't_ramp_s': 1.0, 'dt_s': 0.05},
     'light': {
-        'driver': 'sim',
+        'driver': 'effilux',   # sim | modbus | serial | effilux (реальный USB-Serial)
         'sim': {'k_lx_per_lm': 0.1187, 'luminous_flux_lm': 1000, 'height_m': 2.0},
         'modbus': {'port': '/dev/ttyUSB0', 'baudrate': 9600, 'slave': 16,
                    'function_code': 6, 'register': 40001, 'scale': 1000},
-        'serial': {'port': '/dev/ttyUSB0', 'baudrate': 9600},
+        'serial': {'port': '/dev/ttyUSB0', 'baudrate': 115200, 'scale': 1000, 'timeout': 0.1},
     },
     'masks': {'source': 'synthetic', 'files_dir': None, 'subprocess_cmd': None},
-    'logger': {'path': 'log_agrolight.csv', 'separator': ';'},
+    'logger': {'path': 'log_agrolight.csv', 'separator': ';', 'app_log': 'logs/app.log'},
     'demo': {
         'n_frames': 60, 'n_warmup': 20, 'seed': 20261223,
         'out_dir': 'experiments/demo', 'p_max_w': 100,

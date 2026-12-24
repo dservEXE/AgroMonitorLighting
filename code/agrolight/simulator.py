@@ -145,6 +145,11 @@ class PigScene:
         ys = pig['cy'] + pig['rx'] * np.cos(t) * sa + pig['ry'] * np.sin(t) * ca
         return [[float(x), float(y)] for x, y in zip(xs, ys)]
 
+    def frame_masks(self):
+        '''Эталонные маски в координатах кадра (для детектора и оверлея).'''
+        return self.gt_masks
+
+
     def _build_static_rho(self):
         '''Статическая часть карты отражения: пол, текстура, стены, окно,
         ограждения. Считается один раз; свиньи накладываются поверх в
@@ -317,6 +322,351 @@ class PigScene:
         mpimg.imsave(str(path), self.render(self._last_u if hasattr(self, '_last_u') else 0.0))
 
 
+# ======================================================================
+# Большой вольер 24x12 м с движущейся камерой
+# ======================================================================
+
+MAP_WIDTH = 2400          # 24 м, масштаб 1 см/пиксель
+MAP_HEIGHT = 1200         # 12 м
+WINDOW_W = 640            # окно камеры
+WINDOW_H = 480
+CAM_SWEEP_S = 600.0           # полный проход камеры слева направо, с
+CAM_WIGGLE_PERIOD_S = 60.0    # период виляния маршрута (змейка), с
+CAM_WIGGLE_AMP = 40.0         # амплитуда виляния, px
+BIG_PIG_COUNT = 12
+RHO_TROUGH = np.array([0.26, 0.25, 0.23])    # кормушки (тёмный металл)
+
+BIG_FENCE_POSTS = (
+    [(x, 70) for x in range(60, MAP_WIDTH, 200)] +
+    [(x, MAP_HEIGHT - 70) for x in range(60, MAP_WIDTH, 200)] +
+    [(60, y) for y in range(70, MAP_HEIGHT, 220)] +
+    [(MAP_WIDTH - 60, y) for y in range(70, MAP_HEIGHT, 220)])
+
+
+class BigPenScene:
+    '''Большой вольер 24x12 м (карта 2400x1200 px, 1 см/пикс): 12 свиней,
+    движущаяся камера, освещение той же модели, что и стенд:
+
+      E(x,y) = daylight(время суток) + u * E_led_max * falloff(x,y),
+
+    где falloff — нормированный cos^4-профиль кольцевого светильника с
+    центром под камерой (середина окна 640x480). Камера скользит по
+    маршруту-змейке: продольная скорость <= ~4,4 см/с, поперечное
+    виляние с периодом 60 с. render() возвращает вырез текущего окна,
+    camera_rect() — левый верхний угол окна на карте.'''
+
+    def __init__(self, seed=20261223, k_lx_per_lm=0.1187, flux_lm=1000.0,
+                 height_m=2.0, n_pigs=BIG_PIG_COUNT):
+        self.seed = seed
+        self.k_lx_per_lm = float(k_lx_per_lm)
+        self.flux_lm = float(flux_lm)
+        self.height_m = float(height_m)
+        self.e_led_max = self.k_lx_per_lm * self.flux_lm  # 118,7 лк
+        self.base_rng = np.random.default_rng(seed)
+        self.noise_rng = np.random.default_rng(seed + 7)
+        self.tex_rng = np.random.default_rng(seed + 3)
+        self.tex = 1.0 + 0.04 * self.tex_rng.normal(0.0, 1.0, (MAP_HEIGHT, MAP_WIDTH))
+        self.pigs = self._make_pigs(int(n_pigs))
+        self._build_static_rho()
+        self._build_gt()
+        # камера: маршрут-змейка по карте, центр окна — центр пятна света
+        self.t_cam = 0.0
+        self._cam_x0 = 40.0
+        self._cam_y0 = MAP_HEIGHT / 2.0 - WINDOW_H / 2.0
+        self._falloff_win = None
+        self._falloff_rect = None
+        self._falloff_cache = (None, None)
+        self.set_daylight(20.0)
+
+    # ---------------------------------------------------------- геометрия
+
+    def _make_pigs(self, n):
+        '''12 свиней, разнесённых по карте: шаблон PIGS циклически,
+        сетка 4x3 с разбросом позиций.'''
+        pigs = []
+        for i in range(n):
+            tpl = PIGS[i % len(PIGS)]
+            col = i % 4
+            row = i // 4
+            cx = 280.0 + col * 560.0 + float(self.base_rng.uniform(-70.0, 70.0))
+            cy = 220.0 + row * 380.0 + float(self.base_rng.uniform(-50.0, 50.0))
+            pigs.append({'id': 'pig_%d' % (i + 1), 'cx': cx, 'cy': cy,
+                         'rx': tpl['rx'], 'ry': tpl['ry'], 'angle': tpl['angle']})
+        return pigs
+
+    def _pig_region(self, pig):
+        '''Локальная маска эллипса свиньи на карте: (local, x0, y0, x1, y1).'''
+        r = float(pig['rx']) + float(pig['ry']) + 2
+        x0 = max(0, int(np.floor(pig['cx'] - r)))
+        x1 = min(MAP_WIDTH, int(np.ceil(pig['cx'] + r)) + 1)
+        y0 = max(0, int(np.floor(pig['cy'] - r)))
+        y1 = min(MAP_HEIGHT, int(np.ceil(pig['cy'] + r)) + 1)
+        xs = np.arange(x0, x1, dtype=np.float32)
+        ys = np.arange(y0, y1, dtype=np.float32)
+        ca = np.float32(np.cos(pig['angle']))
+        sa = np.float32(np.sin(pig['angle']))
+        cx = np.float32(pig['cx'])
+        cy = np.float32(pig['cy'])
+        rx = np.float32(pig['rx'])
+        ry = np.float32(pig['ry'])
+        xr = (xs - cx)[None, :] * ca + (ys - cy)[:, None] * sa
+        yr = -(xs - cx)[None, :] * sa + (ys - cy)[:, None] * ca
+        local = (xr / rx) ** 2 + (yr / ry) ** 2 <= np.float32(1.0)
+        return local, x0, y0, x1, y1
+
+    def pig_polygon(self, pig):
+        t = np.linspace(0.0, 2.0 * np.pi, 25, endpoint=False)
+        ca = np.cos(pig['angle'])
+        sa = np.sin(pig['angle'])
+        xs = pig['cx'] + pig['rx'] * np.cos(t) * ca - pig['ry'] * np.sin(t) * sa
+        ys = pig['cy'] + pig['rx'] * np.cos(t) * sa + pig['ry'] * np.sin(t) * ca
+        return [[float(x), float(y)] for x, y in zip(xs, ys)]
+
+    def _build_static_rho(self):
+        '''Статическая карта отражения: пол с текстурой, ограждение по
+        периметру, столбы, кормушки. Свиньи рисуются поверх в render().'''
+        tex = self.tex.astype(np.float32)
+        rho = np.repeat(RHO_FLOOR32[None, None, :], MAP_HEIGHT, axis=0)
+        rho = np.repeat(rho, MAP_WIDTH, axis=1) * tex[:, :, None]
+        rho[:24, :, :] = RHO_WALL[None, None, :]
+        rho[-24:, :, :] = RHO_WALL[None, None, :]
+        rho[:, :24, :] = RHO_WALL[None, None, :]
+        rho[:, -24:, :] = RHO_WALL[None, None, :]
+        rho[56:68, 40:MAP_WIDTH - 40, :] = RHO_FENCE[None, None, :]
+        rho[MAP_HEIGHT - 68:MAP_HEIGHT - 56, 40:MAP_WIDTH - 40, :] = RHO_FENCE[None, None, :]
+        rho[40:MAP_HEIGHT - 40, 56:68, :] = RHO_FENCE[None, None, :]
+        rho[40:MAP_HEIGHT - 40, MAP_WIDTH - 68:MAP_WIDTH - 56, :] = RHO_FENCE[None, None, :]
+        for px, py in BIG_FENCE_POSTS:
+            rho[py - 22:py + 10, px - 5:px + 5, :] = RHO_FENCE[None, None, :]
+        for tx, ty in ((600.0, 300.0), (1200.0, 900.0), (1800.0, 600.0)):
+            x0, x1 = int(tx - 90), int(tx + 90)
+            y0, y1 = int(ty - 40), int(ty + 40)
+            yy, xx = np.mgrid[y0:y1, x0:x1]
+            inside = ((xx - tx) / 90.0) ** 2 + ((yy - ty) / 40.0) ** 2 <= 1.0
+            rho[y0:y1, x0:x1][inside] = RHO_TROUGH
+        self.rho_static = np.clip(rho, 0.05, 1.0)
+
+    def _build_gt(self):
+        '''Эталонные маски (локальные регионы в координатах карты).'''
+        self.gt_masks = []
+        for pig in self.pigs:
+            local, x0, y0, x1, y1 = self._pig_region(pig)
+            self.gt_masks.append({'id': pig['id'], 'label': 'pig', 'mask': local,
+                                  'bbox': [x0, y0, x1, y1],
+                                  'polygon': self.pig_polygon(pig)})
+
+    def frame_masks(self):
+        '''Эталонные маски в координатах текущего окна камеры 640x480.'''
+        x0, y0 = self.camera_rect()
+        out = []
+        for pig in self.pigs:
+            r = float(pig['rx']) + float(pig['ry']) + 2
+            bx0 = max(x0, int(np.floor(pig['cx'] - r)))
+            bx1 = min(x0 + WINDOW_W, int(np.ceil(pig['cx'] + r)) + 1)
+            by0 = max(y0, int(np.floor(pig['cy'] - r)))
+            by1 = min(y0 + WINDOW_H, int(np.ceil(pig['cy'] + r)) + 1)
+            if bx1 <= bx0 or by1 <= by0:
+                continue   # свинья вне окна камеры
+            xs = np.arange(bx0, bx1, dtype=np.float32)
+            ys = np.arange(by0, by1, dtype=np.float32)
+            ca = np.float32(np.cos(pig['angle']))
+            sa = np.float32(np.sin(pig['angle']))
+            cx = np.float32(pig['cx'])
+            cy = np.float32(pig['cy'])
+            rx = np.float32(pig['rx'])
+            ry = np.float32(pig['ry'])
+            xr = (xs - cx)[None, :] * ca + (ys - cy)[:, None] * sa
+            yr = -(xs - cx)[None, :] * sa + (ys - cy)[:, None] * ca
+            local = (xr / rx) ** 2 + (yr / ry) ** 2 <= np.float32(1.0)
+            mask = np.zeros((WINDOW_H, WINDOW_W), dtype=bool)
+            mask[by0 - y0:by1 - y0, bx0 - x0:bx1 - x0] = local
+            out.append({'id': pig['id'], 'label': 'pig', 'mask': mask,
+                        'bbox': [bx0 - x0, by0 - y0, bx1 - 1 - x0, by1 - 1 - y0],
+                        'polygon': [[px - x0, py - y0] for px, py in self.pig_polygon(pig)]})
+        return out
+
+    # --------------------------------------------------- движение и камера
+
+    def camera_step(self, dt):
+        '''Маршрут камеры: плавный проход слева направо и обратно (змейка).
+        Базовая продольная скорость <= ~4,4 см/с, поперечное виляние с
+        периодом 60 с.'''
+        self.t_cam += float(dt)
+        span = float(MAP_WIDTH - WINDOW_W - 80)
+        phase = (self.t_cam % (2.0 * CAM_SWEEP_S)) / (2.0 * CAM_SWEEP_S)
+        xf = 0.5 - 0.5 * np.cos(2.0 * np.pi * phase)   # 0 -> 1 -> 0
+        self._cam_x0 = 40.0 + xf * span
+        self._cam_y0 = (MAP_HEIGHT / 2.0 - WINDOW_H / 2.0
+                        + CAM_WIGGLE_AMP * np.sin(2.0 * np.pi * self.t_cam / CAM_WIGGLE_PERIOD_S))
+
+    def camera_rect(self):
+        '''Левый верхний угол окна камеры на карте, px: (x0, y0).'''
+        x0 = int(np.clip(np.floor(self._cam_x0), 0, MAP_WIDTH - WINDOW_W))
+        y0 = int(np.clip(np.floor(self._cam_y0), 0, MAP_HEIGHT - WINDOW_H))
+        return x0, y0
+
+    def camera_point_m(self):
+        '''Центр окна камеры в метрах на карте вольера.'''
+        x0, y0 = self.camera_rect()
+        return ((x0 + WINDOW_W / 2.0) * PIXEL_SCALE_M,
+                (y0 + WINDOW_H / 2.0) * PIXEL_SCALE_M)
+
+    def step_motion(self, dt):
+        '''Движение свиней по карте (границы вольера) и камеры по маршруту.'''
+        if not hasattr(self, 'pig_headings'):
+            self.pig_headings = [float(self.base_rng.uniform(0.0, 2.0 * np.pi))
+                                 for _ in self.pigs]
+            self.pig_speeds = [float(self.base_rng.uniform(20.0, 55.0))
+                               for _ in self.pigs]
+            self.pig_pause = [0 for _ in self.pigs]
+        for i, pig in enumerate(self.pigs):
+            if self.pig_pause[i] > 0:
+                self.pig_pause[i] -= 1
+                continue
+            if self.base_rng.random() < 0.02:
+                self.pig_pause[i] = int(self.base_rng.integers(3, 10))
+                continue
+            self.pig_headings[i] += float(self.base_rng.normal(0.0, 0.25))
+            v = self.pig_speeds[i]
+            pig['cx'] += v * np.cos(self.pig_headings[i]) * dt
+            pig['cy'] += v * np.sin(self.pig_headings[i]) * dt
+            if pig['cx'] < 60.0 or pig['cx'] > MAP_WIDTH - 60.0:
+                self.pig_headings[i] = np.pi - self.pig_headings[i]
+                pig['cx'] = float(np.clip(pig['cx'], 60.0, MAP_WIDTH - 60.0))
+            if pig['cy'] < 60.0 or pig['cy'] > MAP_HEIGHT - 60.0:
+                self.pig_headings[i] = -self.pig_headings[i]
+                pig['cy'] = float(np.clip(pig['cy'], 60.0, MAP_HEIGHT - 60.0))
+        self.camera_step(dt)
+        self._build_gt()
+
+    # ------------------------------------------------------------ физика
+
+    def set_daylight(self, lux):
+        '''Естественная освещённость по времени суток/облачности, лк
+        (равномерная по вольеру).'''
+        self.daylight_lux = float(lux)
+
+    def set_flux(self, lumens):
+        '''Максимальный световой поток светильника, лм.'''
+        self.flux_lm = float(lumens)
+        self.e_led_max = self.k_lx_per_lm * self.flux_lm
+
+    def _falloff_region(self, x0, y0, x1, y1):
+        '''cos^4-профиль кольцевого светильника (1 в центре окна камеры)
+        в регионе [x0:x1) x [y0:y1) карты.'''
+        cx = self._cam_x0 + WINDOW_W / 2.0
+        cy = self._cam_y0 + WINDOW_H / 2.0
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        r_m = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2) * PIXEL_SCALE_M
+        h = float(self.height_m)
+        cos_theta = h / np.sqrt(h * h + r_m * r_m)
+        return (cos_theta ** 4).astype(np.float32)
+
+    def _falloff_window(self):
+        '''Профиль подсветки в текущем окне камеры (кэш по положению).'''
+        rect = self.camera_rect()
+        if rect != self._falloff_rect or self._falloff_win is None:
+            self._falloff_win = self._falloff_region(
+                rect[0], rect[1], rect[0] + WINDOW_W, rect[1] + WINDOW_H)
+            self._falloff_rect = rect
+        return self._falloff_win
+
+    def _mask_falloff_means(self):
+        '''Средний falloff в каждой маске при текущем положении камеры
+        (кэш по прямоугольнику окна; E = daylight + u*E_led_max*<falloff>
+        считается затем мгновенно для любого u).'''
+        rect = self.camera_rect()
+        if self._falloff_cache[0] == rect:
+            return self._falloff_cache[1]
+        means = {}
+        for m in self.gt_masks:
+            x0, y0, x1, y1 = m['bbox']
+            fall = self._falloff_region(x0, y0, x1, y1)
+            means[m['id']] = float(fall[m['mask']].mean())
+        self._falloff_cache = (rect, means)
+        return means
+
+    def illuminance(self, u):
+        '''E(x,y) в текущем окне камеры (640x480), лк.'''
+        fall = self._falloff_window()
+        amb = np.full((WINDOW_H, WINDOW_W), np.float32(self.daylight_lux),
+                      dtype=np.float32)
+        return amb + np.float32(u) * np.float32(self.e_led_max) * fall
+
+    def illuminance_in_masks(self, u):
+        '''Средняя освещённость в каждой из 12 масок, лк.'''
+        means = self._mask_falloff_means()
+        uu = np.float32(u)
+        e_max = np.float32(self.e_led_max)
+        d = np.float32(self.daylight_lux)
+        return {k: float(d + uu * e_max * np.float32(v)) for k, v in means.items()}
+
+    # -------------------------------------------------------------- рендер
+
+    def render(self, u):
+        '''Вырез окна камеры 640x480 из карты, uint8.'''
+        x0, y0 = self.camera_rect()
+        e_map = self.illuminance(u)
+        rho = self.rho_static[y0:y0 + WINDOW_H, x0:x0 + WINDOW_W].copy()
+        # свиньи поверх статической карты (только видимые в окне)
+        for pig in self.pigs:
+            r = float(pig['rx']) + float(pig['ry']) + 2
+            bx0 = max(x0, int(np.floor(pig['cx'] - r)))
+            bx1 = min(x0 + WINDOW_W, int(np.ceil(pig['cx'] + r)) + 1)
+            by0 = max(y0, int(np.floor(pig['cy'] - r)))
+            by1 = min(y0 + WINDOW_H, int(np.ceil(pig['cy'] + r)) + 1)
+            if bx1 <= bx0 or by1 <= by0:
+                continue
+            xs = np.arange(bx0, bx1, dtype=np.float32)
+            ys = np.arange(by0, by1, dtype=np.float32)
+            ca = np.float32(np.cos(pig['angle']))
+            sa = np.float32(np.sin(pig['angle']))
+            cx = np.float32(pig['cx'])
+            cy = np.float32(pig['cy'])
+            rx = np.float32(pig['rx'])
+            ry = np.float32(pig['ry'])
+            xr = (xs - cx)[None, :] * ca + (ys - cy)[:, None] * sa
+            yr = -(xs - cx)[None, :] * sa + (ys - cy)[:, None] * ca
+            local = (xr / rx) ** 2 + (yr / ry) ** 2 <= np.float32(1.0)
+            rho[by0 - y0:by1 - y0, bx0 - x0:bx1 - x0][local] = RHO_PIG
+        lin = e_map[:, :, None] * rho * SPECTRUM_REF32[None, None, :]
+        idx = (lin * _GAMMA_LUT_STEP + np.float32(0.5)).astype(np.uint32)
+        idx = np.minimum(idx, _GAMMA_LUT_N - 1)
+        dn = _GAMMA_LUT[idx]
+        sigma = _SIGMA_LUT[idx]
+        n_blk = self.noise_rng.standard_normal((WINDOW_H // 2, WINDOW_W // 2, 3),
+                                               dtype=np.float32)
+        noise = np.repeat(np.repeat(n_blk, 2, axis=0), 2, axis=1)
+        dn = dn + noise * sigma
+        img = dn
+        if u > 0.05:
+            for px, py in BIG_FENCE_POSTS:
+                if not (x0 - 40 <= px <= x0 + WINDOW_W + 40 and
+                        y0 - 40 <= py <= y0 + WINDOW_H + 40):
+                    continue
+                gx, gy = px - x0, py - y0
+                gx0 = max(0, gx - 18)
+                gx1 = min(WINDOW_W, gx + 19)
+                gy0 = max(0, gy - 18)
+                gy1 = min(WINDOW_H, gy + 19)
+                yy, xx = np.mgrid[gy0:gy1, gx0:gx1]
+                g = 150.0 * u * np.exp(-((xx - gx) ** 2 + (yy - gy) ** 2)
+                                       / (2.0 * 5.0 ** 2))
+                img[gy0:gy1, gx0:gx1] += g[:, :, None].astype(np.float32)
+        return np.clip(img, 0.0, 255.0).astype(np.uint8)
+
+    # --------------------------------------------------- сохранение файлов
+
+    def gt_objects(self):
+        return [{'id': m['id'], 'label': m['label'], 'bbox': m['bbox'],
+                 'polygon': m['polygon']} for m in self.gt_masks]
+
+    def save_frame(self, path):
+        path = pathlib.Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        mpimg.imsave(str(path), self.render(0.0))
+
+
 def write_annotation(path, frame_id, series_id, objects, extra=None):
     '''Запись JSON разметки или обнаружений.'''
     path = pathlib.Path(path)
@@ -389,5 +739,29 @@ def self_test_simulator():
     assert (tp, fp, fn) == (1, 1, 1)
     tp2, fp2, fn2, _ = match_detections(boxes, [boxes[0], boxes[1]])
     assert (tp2, fp2, fn2) == (2, 0, 0)
+    # большой вольер: 12 свиней, движущаяся камера, вырез окна 640x480
+    pen = BigPenScene(seed=20261223)
+    frame = pen.render(0.3)
+    assert frame.shape == (480, 640, 3) and frame.dtype == np.uint8
+    assert np.isfinite(frame).all()
+    assert len(pen.pigs) == 12 and len(pen.gt_masks) == 12
+    r0 = pen.camera_rect()
+    for _ in range(30):
+        pen.step_motion(0.05)
+    r1 = pen.camera_rect()
+    assert r1 != r0, 'камера вольера не движется: rect не изменился за 30 тактов'
+    assert 0 <= r1[0] <= MAP_WIDTH - WINDOW_W and 0 <= r1[1] <= MAP_HEIGHT - WINDOW_H
+    e_pen0 = pen.illuminance_in_masks(0.0)
+    e_pen7 = pen.illuminance_in_masks(0.7)
+    for key in e_pen0:
+        assert e_pen7[key] > e_pen0[key], key
+    fmasks = pen.frame_masks()
+    assert fmasks, 'в окне камеры нет масок'
+    for m in fmasks:
+        assert 0 <= m['bbox'][0] < WINDOW_W and 0 <= m['bbox'][3] < WINDOW_H
+        assert m['mask'].shape == (WINDOW_H, WINDOW_W)
+    px, py = pen.camera_point_m()
+    assert 0.0 <= px <= 24.0 and 0.0 <= py <= 12.0
     return {'сцены': '2/2 OK', 'falloff': 'нормировка OK',
-            'сопоставление IoU': '1-1 OK'}
+            'сопоставление IoU': '1-1 OK',
+            'вольер 24x12 м': '12 свиней, камера %s->%s за 30 тактов, окно 640x480 OK' % (r0, r1)}

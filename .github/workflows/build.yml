@@ -41,3 +41,28 @@ jobs:
             AgroLight-win64.zip
             AgroLight-macos.dmg
           if-no-files-found: ignore
+
+  # Исполняемый файл arm64 для Raspberry Pi 5 (Ubuntu 24.04, 64-битная ОС)
+  build-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Системные зависимости (tkinter, сборка PyInstaller)
+        run: sudo apt-get update && sudo apt-get install -y python3-tk python3-dev binutils
+      - name: Зависимости
+        run: pip install -r requirements.txt pyinstaller
+      - name: Сборка PyInstaller (arm64)
+        run: pyinstaller AgroLight.spec --noconfirm
+      - name: Упаковка Linux arm64 (tar.gz)
+        run: |
+          ls -la dist/
+          tar -C dist -czf AgroLight-linux-arm64.tar.gz AgroMonitorLighting
+      - name: Артефакты
+        uses: actions/upload-artifact@v4
+        with:
+          name: AgroLight-linux-arm64
+          path: AgroLight-linux-arm64.tar.gz
+          if-no-files-found: error

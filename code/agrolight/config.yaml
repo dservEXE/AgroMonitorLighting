@@ -7,7 +7,7 @@ seed: 20261223
 
 source:
   type: frames              # frames (каталог кадров, основной стенд) | rtsp | video
-  rtsp_url: rtsp://192.168.1.100:8554/rgb   # RGB-поток cam-module (MediaMTX)
+  rtsp_url: rtsp://127.0.0.1:8554/agromonitor   # RGB-поток cam-module (MediaMTX)
   frames_dir: experiments/demo/frames/s1_weak_const   # путь от корня исследования
   video_path: null          # путь к видеофайлу при type: video
   fps: 15                   # частота кадров контура управления
@@ -15,6 +15,7 @@ source:
 
 camera:
   ae_lock: true             # экспозиция и баланс белого фиксируются на цикл
+  rtsp_url: rtsp://127.0.0.1:8554/agromonitor   # адрес камеры в реальном режиме
 
 analysis:
   y_weights: [0.299, 0.587, 0.114]   # Y = 0.299R + 0.587G + 0.114B (Rec. 709)
@@ -71,7 +72,7 @@ transition:
   dt_s: 0.05                # шаг дискретизации профиля рампы
 
 light:
-  driver: sim               # sim | modbus | serial (заглушки без реального порта)
+  driver: effilux           # sim | modbus | serial | effilux (реальный USB-Serial через ESP32)
   sim:
     k_lx_per_lm: 0.1187     # k = E_центр/Ф (блок 4), лк/лм
     luminous_flux_lm: 1000  # поток кольцевого светильника, лм (сценарно)
@@ -85,7 +86,9 @@ light:
     scale: 1000             # uint16 = round(u * scale)
   serial:
     port: /dev/ttyUSB0
-    baudrate: 9600
+    baudrate: 115200
+    scale: 1000            # uint16 = round(u * scale)
+    timeout: 0.1           # таймаут чтения ответа 'OK u=...', с
 
 masks:
   source: synthetic         # synthetic | files (JSON-разметка) | subprocess (YOLO11)
@@ -95,6 +98,7 @@ masks:
 logger:
   path: log_agrolight.csv
   separator: ;
+  app_log: logs/app.log   # текстовый журнал приложения (datetime + уровень)
 
 demo:
   n_frames: 60              # кадров в серии

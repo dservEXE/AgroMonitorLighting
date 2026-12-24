@@ -1,12 +1,18 @@
 # -*- coding: utf-8 -*-
-"""Демо-стенд адаптивной подсветки (tkinter): время суток, автоматика,
-люмены, ватты, повербанк, модели LED, движение свиней, ускорение времени.
+"""Единое приложение «АгроМонитор» (tkinter): демо-режим и реальный режим.
+
+ДЕМО-режим (Checkbutton вверху панели): синтетическая сцена — стенд 640x480
+(равномерный свет / окно с тенью) или большой вольер 24x12 м с 12 свиньями и
+движущейся камерой (окно скользит по маршруту-змейке). Реальный режим:
+RTSP-камера (cv2) + светильник Effilux через ESP32/USB-Serial (pyserial).
+
+Оверлей подсветки: контур каждой маски цветом по освещённости (зелёный
+>= 40 лк, жёлтый 25-40, красный < 25) и метка «E=XX лк», легенда в углу.
+Надёжность: каждый такт в try/except, журнал logs/app.log, счётчик
+«нет кадров N с», автопереподключение камеры и порта, watchdog светильника.
 
 Запуск: python gui.py | самопроверка: python gui.py --selftest
 Бенчмарк: python gui.py --bench (300 тактов _advance без окна, мс/такт)
-
-Тёмная тема, панель из LabelFrame, мини-график u(t), счётчик реального FPS,
-пуск/пауза по пробелу, ползунок времени с защитой от «борьбы» с автосинком.
 """
 
 import collections
@@ -25,15 +31,21 @@ if str(_HERE.parents[1]) not in sys.path:
     sys.path.insert(0, str(_HERE.parents[1]))
 
 from agrolight.config import load_config
-from agrolight.simulator import PigScene
+from agrolight.simulator import PigScene, BigPenScene
 from agrolight.masks import SyntheticMaskSource
-from agrolight.light import SimLight
+from agrolight.camera import (make_source, FrameSourceError, MockFrameSource,
+                              RtspSource)
+from agrolight.light import (SimLight, make_driver, EffiluxSerialDriver,
+                             SerialMock, HAVE_SERIAL)
+from agrolight.logger import AppLog
 from agrolight.main import Pipeline
 from agrolight.daylight import daylight_lux, hhmm
 from agrolight.led_models import (LED_MODELS, lamp_flux_lm, lamp_power_w,
                                   powerbank_hours)
 
-SCENARIOS = {'Равномерный свет в корпусе': 'weak_uniform', 'Окно + тень (неравномерно)': 'nonuniform'}
+SCENARIOS = {'Равномерный свет в корпусе': 'weak_uniform',
+             'Окно + тень (неравномерно)': 'nonuniform',
+             'Вольер 24×12 м (камера движется)': 'big_pen'}
 SPEEDS = [('×1 — реальное время', 1.0), ('×2', 2.0), ('×5', 5.0), ('×10', 10.0),
           ('×30', 30.0), ('×60 — минута за секунду', 60.0),
           ('×300', 300.0), ('×600 — час за 6 секунд', 600.0)]
@@ -42,8 +54,34 @@ FPS_SIM = 30.0          # частота тактов регулятора (ра
 MAX_SUBSTEPS = 24       # предел субшагов на такт (быстрое ускорение)
 HISTORY_WINDOW_S = 60.0 # окно мини-графика u(t), секунд симуляции
 
+# пороги оверлея освещённости, лк
+ILLUM_GOOD_LX = 40.0
+ILLUM_WARN_LX = 25.0
+ILLUM_COLORS = {'good': '#2ecc40', 'warn': '#ffd54d', 'low': '#ff4d4d'}
+
 BG = '#1e1e1e'
 FG = '#e0e0e0'
+
+
+def illum_color_lx(e):
+    '''Цвет контура маски по освещённости: зелёный >= 40 лк, жёлтый
+    25-40 лк, красный < 25 лк; None — белый (нет данных).'''
+    if e is None:
+        return '#ffffff'
+    if e >= ILLUM_GOOD_LX:
+        return ILLUM_COLORS['good']
+    if e >= ILLUM_WARN_LX:
+        return ILLUM_COLORS['warn']
+    return ILLUM_COLORS['low']
+
+
+def estimate_e_from_y50(y50):
+    '''Оценка освещённости маски по её яркости (реальный режим, без
+    люксметра). Модель камеры блока 2: DN = 255·(E·ρ·s/(E_ref·ρ_ref))^0.45,
+    E_ref·ρ_ref = 160, ρ свиньи ≈ 0.5, s ≈ 1.0 → E ≈ 320·(DN/255)^(1/0.45).'''
+    if y50 is None:
+        return None
+    return 320.0 * (max(1.0, min(255.0, float(y50))) / 255.0) ** (1.0 / 0.45)
 
 
 class MemLogger:
@@ -72,7 +110,9 @@ class SceneMaskSource(SyntheticMaskSource):
 
     def detect(self, frame, frame_id='', **kw):
         e_means = self.scene.illuminance_in_masks(self.u_lit)
-        return super().detect(frame, gt_masks=self.scene.gt_masks, e_means=e_means,
+        getter = getattr(self.scene, 'frame_masks', None)
+        gt_masks = getter() if callable(getter) else self.scene.gt_masks
+        return super().detect(frame, gt_masks=gt_masks, e_means=e_means,
                               u=self.u_lit, fence_positions=None, frame_id=frame_id)
 
 
@@ -113,6 +153,8 @@ def _style_dark(root):
                                          ('pressed', '#0858b5')])
     st.configure('TRadiobutton', background=BG, foreground=FG)
     st.map('TRadiobutton', background=[('active', BG)])
+    st.configure('TCheckbutton', background=BG, foreground=FG)
+    st.map('TCheckbutton', background=[('active', BG)])
     st.configure('TEntry', fieldbackground='#2d2d2d', foreground=FG,
                  insertcolor=FG)
     st.configure('TMenubutton', background='#333333', foreground=FG,
@@ -151,7 +193,12 @@ class App:
         self.cfg['source']['fps'] = FPS_SIM   # контур управления на 30 Гц
         self.fps = FPS_SIM
         self.logger = MemLogger()
+        self.applog = AppLog(self.cfg.get('logger', {}).get('app_log', 'logs/app.log'))
         self.driver = SimLight(self.cfg)
+        self.demo_mode = True
+        self.cam_source = None
+        self.no_frame_since = None
+        self.light_watchdog = 'свет: модель (демо)'
         self.fid = 0
         self.cycle_job = None
         self.energy_wh = 0.0
@@ -167,10 +214,11 @@ class App:
         self._history = collections.deque(maxlen=2000)  # (t_сим, u, день/250)
         self._tick_dur = collections.deque(maxlen=30)  # длительности тактов
         self._next_tick = 0.0
-        root.title('АгроМонитор — адаптивная подсветка: время суток, люмены, энергия')
+        root.title('АгроМонитор — адаптивная подсветка: демо-вольер и реальный режим')
         self._build_ui()
         self._programmatic_set = False
         self.reset_scene()
+        self.applog.log('INFO', 'приложение запущено (демо-режим)')
         root.bind_all('<space>', self._on_space)
 
     # ------------------------------------------------------------ построение
@@ -184,8 +232,19 @@ class App:
         panel = ttk.Frame(top)
         panel.pack(side='left', fill='both', expand=True)
 
+        # ---- «Режим»: переключатель демо/реальный
+        f_mode = ttk.LabelFrame(panel, text='Режим', padding=6)
+        f_mode.pack(fill='x', pady=(0, 6))
+        self.demo_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f_mode, text='Демо-режим (синтетическая сцена)',
+                        variable=self.demo_var,
+                        command=self._switch_mode).pack(anchor='w')
+        self.mode_status = tk.StringVar(value='ДЕМО: стенд')
+        ttk.Label(f_mode, textvariable=self.mode_status, foreground='#8ab4f8',
+                  justify='left', wraplength=380).pack(anchor='w', pady=(4, 0))
+
         # ---- «Освещение и сцена»
-        f_scene = ttk.LabelFrame(panel, text='Освещение и сцена', padding=6)
+        f_scene = ttk.LabelFrame(panel, text='Освещение и сцена (демо)', padding=6)
         f_scene.pack(fill='x', pady=(0, 6))
         ttk.Label(f_scene, text='Сцена').pack(anchor='w')
         self.scen_var = tk.StringVar(value='Равномерный свет в корпусе')
@@ -295,7 +354,7 @@ class App:
         self.status.config(text='Скорость времени: ×%g' % self.speed)
 
     def _apply_daylight(self):
-        if self.scene is None or self._programmatic_set:
+        if self.scene is None or self._programmatic_set or not getattr(self, 'demo_mode', True):
             return
         hour = (float(self.time_scale.get()) if self._dragging_time
                 else self.sim_hours % 24.0)
@@ -317,13 +376,40 @@ class App:
         self.status.config(text='Модель: %s (до %d лм, %s Вт)' % (
             self.model['name'], self.model['max_lm'], self.model['max_w']))
 
+    def _switch_mode(self):
+        '''Переключатель «Демо-режим»: ВКЛ — синтетическая сцена,
+        ВЫКЛ — реальная камера RTSP + светильник из конфигурации.'''
+        demo = bool(self.demo_var.get())
+        self.demo_mode = demo
+        self.applog.log('INFO', 'режим: %s' % ('демо (синтетическая сцена)' if demo
+                                                else 'реальный (камера + светильник)'))
+        if demo:
+            self.driver = SimLight(self.cfg)
+            self.cam_source = None
+            self.no_frame_since = None
+            self.light_watchdog = 'свет: модель (демо)'
+            self.reset_scene()
+        else:
+            self._setup_real()
+
     def reset_scene(self):
+        if not self.demo_mode:
+            self._setup_real()
+            return
         try:
             self.cfg['control']['auto']['u_min'] = float(self.u_min_var.get())
             self.cfg['control']['auto']['u_max'] = float(self.u_max_var.get())
         except (ValueError, TypeError):
             pass
-        self.scene = PigScene(scenario=SCENARIOS[self.scen_var.get()], seed=20261223)
+        scen = SCENARIOS[self.scen_var.get()]
+        if scen == 'big_pen':
+            sim_cfg = self.cfg.get('light', {}).get('sim', {})
+            self.scene = BigPenScene(seed=20261223,
+                                     k_lx_per_lm=sim_cfg.get('k_lx_per_lm', 0.1187),
+                                     flux_lm=self.model['max_lm'],
+                                     height_m=sim_cfg.get('height_m', 2.0))
+        else:
+            self.scene = PigScene(scenario=scen, seed=20261223)
         self.sim_hours = float(self.time_scale.get())
         self.sim_day = 1
         self._apply_model()
@@ -339,13 +425,65 @@ class App:
         self._display_frame = None
         self._history.clear()
         self._tick_dur.clear()
-        self.log_text.configure(state='normal')
-        self.log_text.delete('1.0', 'end')
-        self.log_text.configure(state='disabled')
+        self._clear_log_view()
         self._render_frame()
         self._draw_graph()
         self._update_clock()
-        self.status.config(text='Сцена сброшена')
+        self.status.config(text='Сцена сброшена (%s)' % self.scen_var.get())
+
+    def _setup_real(self):
+        '''Реальный режим: RTSP-камера (cv2) и драйвер светильника из
+        конфигурации. Любая недоступность оборудования фиксируется в
+        статусе и журнале, приложение продолжает работать.'''
+        try:
+            self.driver = make_driver(self.cfg, log_callback=self._driver_log)
+        except Exception as exc:
+            self.driver = SimLight(self.cfg)
+            self._log_error('драйвер светильника недоступен (%s), используется модель' % exc)
+        try:
+            self.cam_source = make_source(self.cfg)
+            stype = self.cfg['source'].get('type', 'rtsp')
+            url = (self.cfg['source'].get('rtsp_url')
+                   or self.cfg.get('camera', {}).get('rtsp_url', ''))
+            self.mode_status.set('РЕАЛ: %s %s' % (stype.upper(), url))
+            self.applog.log('INFO', 'реальный режим: источник %s (%s), драйвер %s' % (
+                stype, url, self.cfg['light'].get('driver')))
+        except FrameSourceError as exc:
+            self.cam_source = None
+            self.mode_status.set('РЕАЛ: камера недоступна — %s' % exc)
+            self._log_error('камера недоступна: %s' % exc)
+        # маски: файлы или внешний детектор (synthetic в реальном режиме = нет масок)
+        mask_cfg = self.cfg.get('masks', {})
+        self.mask_source = None
+        try:
+            if mask_cfg.get('source') == 'files' and mask_cfg.get('files_dir'):
+                from agrolight.masks import FilesMaskSource
+                self.mask_source = FilesMaskSource(mask_cfg.get('files_dir'))
+            elif mask_cfg.get('source') == 'subprocess' and mask_cfg.get('subprocess_cmd'):
+                from agrolight.masks import SubprocessMaskSource
+                self.mask_source = SubprocessMaskSource(mask_cfg.get('subprocess_cmd'))
+        except Exception as exc:
+            self._log_error('источник масок недоступен: %s' % exc)
+        mode = 'auto' if self.mode_var.get() == 'auto' else 'manual'
+        self.pipeline = Pipeline(self.cfg, mode, float(self.u_scale.get()),
+                                 self.logger, self.driver, mask_source=self.mask_source)
+        self.fid = 0
+        self.energy_wh = 0.0
+        self.no_frame_since = None
+        self.real_start = time.monotonic()
+        self.real_elapsed = 0.0
+        self._display_frame = None
+        self._history.clear()
+        self._tick_dur.clear()
+        self._clear_log_view()
+        self._update_watchdog()
+        self._render_frame_real(None)
+        self._draw_graph()
+        self._update_clock()
+        self.status.config(text='Реальный режим: камера %s' % self.cfg['source'].get('type', 'rtsp'))
+
+    def _driver_log(self, record):
+        self.applog.log(record.get('level', 'INFO'), '[свет] %s' % record.get('message', ''))
 
     def _sync_manual(self):
         if self.pipeline and self.pipeline.mode == 'manual':
@@ -387,6 +525,42 @@ class App:
                               daylight_lux(hour) * cloud / 250.0))
         return rec, u_act
 
+    def _real_tick(self, dt_sim):
+        '''Такт реального режима: кадр из камеры (или потеря), регулятор,
+        драйвер светильника; ошибки не выбрасываются.'''
+        self.sim_hours += dt_sim / 3600.0
+        if self.sim_hours >= 24.0:
+            self.sim_hours -= 24.0
+            self.sim_day += 1
+        ts = datetime.datetime.now().isoformat(timespec='milliseconds')
+        self.fid += 1
+        fid = 'frame_%03d' % self.fid
+        frame, ok = None, False
+        if self.cam_source is not None:
+            try:
+                frame, ok = self.cam_source.read()
+            except Exception as exc:
+                self._log_error('ошибка камеры: %s' % exc)
+                frame, ok = None, False
+        u_lit = self.pipeline.ramper.current()
+        if not ok or frame is None:
+            if self.no_frame_since is None:
+                self.no_frame_since = time.monotonic()
+            rec = self.pipeline.step_lost(ts, fid)
+            self.applog.log('WARN', '%s: нет кадра (%.0f с)' % (
+                fid, time.monotonic() - self.no_frame_since))
+            return rec, rec['u_actual']
+        self.no_frame_since = None
+        rec = self.pipeline.step(frame, ts, fid, u_lit=u_lit)
+        u_act = rec['u_actual']
+        self.energy_wh += lamp_power_w(self.model, u_act) * dt_sim / 3600.0
+        self.real_elapsed = time.monotonic() - self.real_start
+        self._display_frame = frame
+        hour = self.sim_hours % 24.0
+        self._history.append((self.sim_hours * 3600.0, u_act,
+                              daylight_lux(hour) / 250.0))
+        return rec, u_act
+
     def _sync_time_slider(self):
         if self._dragging_time:
             return   # не бороться с ручным перетаскиванием
@@ -399,17 +573,28 @@ class App:
                 self._programmatic_set = False
 
     def step_once(self):
+        '''Один такт цикла; каждая часть в try/except: ошибка пишется в
+        журнал (logs/app.log и панель), цикл продолжается.'''
         t0 = time.monotonic()
-        dt_sim = self.speed * CYCLE_MS / 1000.0
-        rec, u_act = self._advance(dt_sim)
-        self._render_frame()
-        self._log_append(self.logger.last_line())
-        self._update_clock()
-        self._update_metrics(rec, u_act)
-        self._draw_graph()
-        self._tick_dur.append(time.monotonic() - t0)
-        if len(self.pipeline.records) > 200:   # не копить историю кадров
-            del self.pipeline.records[:-100]
+        try:
+            dt_sim = self.speed * CYCLE_MS / 1000.0
+            if self.demo_mode:
+                rec, u_act = self._advance(dt_sim)
+                self._render_frame()
+            else:
+                rec, u_act = self._real_tick(dt_sim)
+                self._render_frame_real(rec)
+            self._log_append(self.logger.last_line())
+            self._update_watchdog()
+            self._update_clock()
+            self._update_metrics(rec, u_act)
+            self._draw_graph()
+        except Exception as exc:
+            self._log_error('ошибка такта: %r' % exc)
+        finally:
+            self._tick_dur.append(time.monotonic() - t0)
+            if self.pipeline is not None and len(self.pipeline.records) > 200:
+                del self.pipeline.records[:-100]
 
     def toggle_cycle(self):
         if self.cycle_job:
@@ -437,36 +622,114 @@ class App:
         return 'break'
 
     def fade_off(self):
-        self.pipeline.ramper.set_target(0.0)
-        self.status.config(text='Плавное гашение запущено (квинтическая рампа)')
+        if self.pipeline is not None:
+            self.pipeline.ramper.set_target(0.0)
+            self.status.config(text='Плавное гашение запущено (квинтическая рампа)')
 
     # ----------------------------------------------------------- отображение
 
+    def _overlay_detections(self, masks, e_by_id):
+        '''Оверлей подсветки: контур каждой маски цветом по освещённости
+        (зелёный >= 40 лк, жёлтый 25-40, красный < 25) и метка «E=XX лк».'''
+        for m in masks:
+            e = e_by_id.get(m['id']) if e_by_id else None
+            color = illum_color_lx(e)
+            pts = [c for xy in m['polygon'] for c in xy]
+            self.canvas.create_line(pts, fill=color, width=2)
+            bx = m['bbox']
+            label = 'E=%s лк' % (('%.0f' % e) if e is not None else '—')
+            self.canvas.create_text(bx[0] + 2, max(0, bx[1] - 12), anchor='sw',
+                                    fill=color, text=label,
+                                    font=('TkDefaultFont', 9, 'bold'))
+
+    def _draw_legend(self):
+        '''Легенда оверлея: три квадратика с подписями в правом верхнем углу.'''
+        items = [(ILLUM_COLORS['good'], '≥ %d лк' % ILLUM_GOOD_LX),
+                 (ILLUM_COLORS['warn'], '%d–%d лк' % (ILLUM_WARN_LX, ILLUM_GOOD_LX)),
+                 (ILLUM_COLORS['low'], '< %d лк' % ILLUM_WARN_LX)]
+        x0 = 640 - 118
+        for i, (color, label) in enumerate(items):
+            yy = 40 + i * 22
+            self.canvas.create_rectangle(x0, yy, x0 + 12, yy + 12, fill=color,
+                                         outline=color)
+            self.canvas.create_text(x0 + 16, yy + 1, anchor='nw', fill='#ffffff',
+                                    text=label, font=('TkDefaultFont', 9))
+
     def _render_frame(self):
+        '''Кадр демо-режима + эталонные маски + оверлей освещённости.'''
         u_now = self.pipeline.ramper.current()
+        u_act = u_now
+        if self.pipeline.records:
+            u_act = self.pipeline.records[-1]['u_actual']
         frame = self._display_frame
         if frame is None:
-            frame = self.scene.render(u_now)
+            frame = self.scene.render(u_act)
         self.photo = np_to_photo(frame)
         self.canvas.delete('all')
         self.canvas.create_image(0, 0, anchor='nw', image=self.photo)
-        for gt in self.scene.gt_masks:
+        e_by_id = self.scene.illuminance_in_masks(u_act)
+        for gt in self.scene.frame_masks():
             pts = [c for xy in gt['polygon'] for c in xy]
             self.canvas.create_line(pts, fill='#00ff88', dash=(4, 3), width=1)
         if self.pipeline.records:
-            for m in self.pipeline.records[-1]['masks']:
-                pts = [c for xy in m['polygon'] for c in xy]
-                self.canvas.create_line(pts, fill='#ff5050', width=2)
+            self._overlay_detections(self.pipeline.records[-1]['masks'], e_by_id)
+        self._draw_legend()
         hour = self.sim_hours % 24.0
         cloud = float(self.cloud_scale.get()) / 100.0
-        lum = lamp_flux_lm(self.model, u_now)
-        watt = lamp_power_w(self.model, u_now)
+        lum = lamp_flux_lm(self.model, u_act)
+        watt = lamp_power_w(self.model, u_act)
         self.canvas.create_text(12, 12, anchor='nw', fill='#ffffff',
-                                text='день %d, %s | облачность %d%% | день ≈ %.0f лк | u = %.3f | %d лм | %.1f Вт' % (
+                                text='день %d, %s | облачность %d%% | день ≈ %.0f лк | u=%.3f | %d лм | %.1f Вт' % (
                                     self.sim_day, hhmm(hour), int(self.cloud_scale.get()),
-                                    daylight_lux(hour) * cloud, u_now, int(lum), watt))
+                                    daylight_lux(hour) * cloud, u_act, int(lum), watt))
         self.canvas.create_text(12, 466, anchor='nw', fill='#ffffff',
-                                text='зелёный — эталон, красный — обнаружения (синтетическая иллюстрация)')
+                                text='контур по освещённости: зелёный ≥ 40 лк, жёлтый 25–40, красный < 25 лк')
+
+    def _render_frame_real(self, rec):
+        '''Кадр реального режима + оверлей; при отсутствии кадра —
+        заставка со статусом переподключения.'''
+        frame = self._display_frame
+        if frame is None:
+            self.canvas.delete('all')
+            self.canvas.create_text(320, 240, fill='#8a8a8a', justify='center',
+                                    text='Нет кадра\n(камера подключается: проверьте RTSP-адрес\nи сеть; переподключение каждые 2 с)')
+            self._draw_legend()
+            self.canvas.create_text(12, 466, anchor='nw', fill='#ffffff',
+                                    text='реальный режим: кадры камеры + оверлей подсветки')
+            return
+        self.photo = np_to_photo(frame)
+        self.canvas.delete('all')
+        self.canvas.create_image(0, 0, anchor='nw', image=self.photo)
+        e_by_id = {}
+        if rec and rec.get('feats'):
+            for f in rec['feats']:
+                e_by_id[f['id']] = estimate_e_from_y50(f.get('y50'))
+        if rec:
+            self._overlay_detections(rec.get('masks') or [], e_by_id)
+        self._draw_legend()
+        url = (self.cfg['source'].get('rtsp_url')
+               or self.cfg.get('camera', {}).get('rtsp_url') or '—')
+        nof = ''
+        if self.no_frame_since is not None:
+            nof = ' | нет кадров %.0f с' % (time.monotonic() - self.no_frame_since)
+        self.canvas.create_text(12, 12, anchor='nw', fill='#ffffff',
+                                text='РЕАЛ: %s | кадр %d%s | %s' % (
+                                    url, self.fid, nof, self.light_watchdog))
+        self.canvas.create_text(12, 466, anchor='nw', fill='#ffffff',
+                                text='контур по освещённости (E — оценка по яркости кадра): зелёный ≥ 40, жёлтый 25–40, красный < 25 лк')
+
+    def _update_watchdog(self):
+        '''Статус связи со светильником: «свет: связь OK / потеряна».'''
+        try:
+            st = self.driver.get_state()
+        except Exception:
+            st = {}
+        if self.demo_mode:
+            self.light_watchdog = 'свет: модель (демо)'
+        elif st.get('driver') == 'effilux_serial':
+            self.light_watchdog = 'свет: %s' % st.get('watchdog', 'потеряна')
+        else:
+            self.light_watchdog = 'свет: связь OK'
 
     def _update_clock(self):
         mm = int(self.real_elapsed // 60)
@@ -477,28 +740,67 @@ class App:
             fps = int(round(1.0 / avg)) if avg > 0.001 else 0
         hour = self.sim_hours % 24.0
         lux = daylight_lux(hour) * float(self.cloud_scale.get()) / 100.0
-        self.clock_var.set('Симуляция: день %d, %s (×%g) | Реальное: %02d:%02d | FPS: %d' % (
-            self.sim_day, hhmm(hour), self.speed, mm, ss, fps))
-        self.time_info_var.set('%s · %.0f лк' % (hhmm(hour), lux))
+        if self.demo_mode:
+            self.clock_var.set('Симуляция: день %d, %s (×%g) | Реальное: %02d:%02d | FPS: %d' % (
+                self.sim_day, hhmm(hour), self.speed, mm, ss, fps))
+            self.time_info_var.set('%s · %.0f лк' % (hhmm(hour), lux))
+            if isinstance(self.scene, BigPenScene):
+                cx, cy = self.scene.camera_point_m()
+                self.mode_status.set('ДЕМО: вольер 24×12 м, камера в точке (%.1f, %.1f) м' % (cx, cy))
+            else:
+                self.mode_status.set('ДЕМО: стенд «%s» | %s' % (
+                    self.scen_var.get(), self.light_watchdog))
+        else:
+            url = (self.cfg['source'].get('rtsp_url')
+                   or self.cfg.get('camera', {}).get('rtsp_url') or '—')
+            nof = ''
+            if self.no_frame_since is not None:
+                nof = ' | нет кадров %.0f с' % (time.monotonic() - self.no_frame_since)
+            if self.cam_source is None:
+                self.mode_status.set('РЕАЛ: камера недоступна — см. журнал | %s%s' % (
+                    self.light_watchdog, nof))
+            else:
+                self.mode_status.set('РЕАЛ: RTSP %s | %s%s' % (url, self.light_watchdog, nof))
+            self.clock_var.set('РЕАЛ: %02d:%02d | FPS: %d | кадр %d' % (mm, ss, fps, self.fid))
 
     def _update_metrics(self, rec, u_act):
-        st = rec['stats']
-        e_means = self.scene.illuminance_in_masks(u_act)
-        e_vals = list(e_means.values())
-        lum = lamp_flux_lm(self.model, u_act)
-        watt = lamp_power_w(self.model, u_act)
-        pb_h = powerbank_hours(self.model, u_act)
-        cycles = pb_h * 3600.0 / 30.0 if pb_h != float('inf') else float('inf')
-        self.metrics.set(
-            'Естественный свет: %.0f лк | Подсветка: u = %.3f, %d лм, %.1f Вт\n'
-            'Освещённость в масках: %.0f–%.0f лк | Y50 кадра: %s | f_sat: %.3f\n'
-            'Масок: %d | Qi ср.: %s | Энергия сеанса: %.2f Вт·ч\n'
-            'Повербанк 10 000 мА·ч: ≈ %.1f ч непрерывно (~%d циклов по 30 с)' % (
-                self.scene.daylight_lux, u_act, int(lum), watt,
-                min(e_vals), max(e_vals), st['y50'], st['f_sat'],
-                len(rec['feats']),
-                ('%.3f' % rec['qi_mean']) if rec.get('qi_mean') is not None else '—',
-                self.energy_wh, pb_h, cycles))
+        if self.demo_mode:
+            st = rec['stats']
+            e_means = self.scene.illuminance_in_masks(u_act)
+            e_vals = list(e_means.values())
+            lum = lamp_flux_lm(self.model, u_act)
+            watt = lamp_power_w(self.model, u_act)
+            pb_h = powerbank_hours(self.model, u_act)
+            cycles = pb_h * 3600.0 / 30.0 if pb_h != float('inf') else float('inf')
+            self.metrics.set(
+                'Естественный свет: %.0f лк | Подсветка: u = %.3f, %d лм, %.1f Вт\n'
+                'Освещённость в масках: %.0f–%.0f лк | Y50 кадра: %s | f_sat: %.3f\n'
+                'Масок: %d | Qi ср.: %s | Энергия сеанса: %.2f Вт·ч\n'
+                'Повербанк 10 000 мА·ч: ≈ %.1f ч непрерывно (~%d циклов по 30 с)' % (
+                    self.scene.daylight_lux, u_act, int(lum), watt,
+                    min(e_vals), max(e_vals), st['y50'], st['f_sat'],
+                    len(rec['feats']),
+                    ('%.3f' % rec['qi_mean']) if rec.get('qi_mean') is not None else '—',
+                    self.energy_wh, pb_h, cycles))
+        else:
+            feats = rec.get('feats') or []
+            e_vals = [estimate_e_from_y50(f.get('y50')) for f in feats]
+            e_vals = [v for v in e_vals if v is not None]
+            skipped = getattr(self.cam_source, 'skipped', 0) if self.cam_source else 0
+            nof = ''
+            if self.no_frame_since is not None:
+                nof = ', нет кадров %.0f с' % (time.monotonic() - self.no_frame_since)
+            self.metrics.set(
+                'Реальный режим: камера %s\n'
+                'Подсветка: u = %.3f | %s\n'
+                'E в масках (оценка по яркости): %s лк | Масок: %d\n'
+                'Пропущено кадров: %d%s | Qi ср.: %s | Энергия: %.2f Вт·ч' % (
+                    self.cfg['source'].get('type', 'rtsp'),
+                    u_act, self.light_watchdog,
+                    ('%.0f–%.0f' % (min(e_vals), max(e_vals))) if e_vals else '—',
+                    len(feats), skipped, nof,
+                    ('%.3f' % rec['qi_mean']) if rec.get('qi_mean') is not None else '—',
+                    self.energy_wh))
 
     def _draw_graph(self):
         '''Мини-график: u(t) синяя линия, естественный свет/250 жёлтая,
@@ -536,8 +838,18 @@ class App:
                        font=('TkDefaultFont', 8),
                        text='u(t) синяя · день/250 жёлтая · окно 60 с')
 
+    def _clear_log_view(self):
+        t = getattr(self, 'log_text', None)
+        if t is None:
+            return
+        t.configure(state='normal')
+        t.delete('1.0', 'end')
+        t.configure(state='disabled')
+
     def _log_append(self, line):
-        t = self.log_text
+        t = getattr(self, 'log_text', None)
+        if t is None:
+            return
         t.configure(state='normal')
         t.insert('end', line + '\n')
         n = int(t.index('end-1c').split('.')[0])
@@ -546,16 +858,30 @@ class App:
         t.see('end')
         t.configure(state='disabled')
 
+    def _log_error(self, message):
+        '''Ошибка: строка в файловый журнал и в журнал на панели.'''
+        self.applog.log('ERROR', message)
+        self._log_append('ERROR: %s' % message)
+        try:
+            self.status.config(text='Ошибка: %s (цикл продолжается)' % message)
+        except Exception:
+            pass
 
-def _headless_app(cfg, speed=1.0):
-    '''App без окна: минимальный набор атрибутов для _advance
+
+def _headless_app(cfg, speed=1.0, real=False, cam_source=None, driver=None):
+    '''App без окна: минимальный набор атрибутов для _advance/_real_tick
     (используется в --selftest и --bench).'''
     app = App.__new__(App)
     app.cfg = cfg
     app.fps = FPS_SIM
     app.rng = np.random.default_rng(20261223)
     app.logger = MemLogger()
-    app.driver = SimLight(cfg)
+    app.applog = AppLog(cfg.get('logger', {}).get('app_log', 'logs/app.log'))
+    app.demo_mode = not real
+    app.cam_source = cam_source
+    app.no_frame_since = None
+    app.light_watchdog = 'свет: модель (демо)'
+    app.driver = driver if driver is not None else SimLight(cfg)
     app.fid = 0
     app.energy_wh = 0.0
     app.speed = speed
@@ -568,11 +894,6 @@ def _headless_app(cfg, speed=1.0):
     app._programmatic_set = False
     app._history = collections.deque()
     app._display_frame = None
-    app.scene = PigScene(scenario='weak_uniform', seed=20261223)
-    app.scene.set_daylight(daylight_lux(20.0) * 0.6)
-    app.mask_source = SceneMaskSource(app.rng, app.scene)
-    app.pipeline = Pipeline(cfg, 'auto', 0.5, app.logger, app.driver,
-                            mask_source=app.mask_source)
 
     class FakeScale:
         def __init__(self, v=0.0):
@@ -586,6 +907,17 @@ def _headless_app(cfg, speed=1.0):
 
     app.time_scale = FakeScale(20.0)
     app.cloud_scale = FakeScale(60.0)
+    if real:
+        app.scene = None
+        app.mask_source = None
+        app.pipeline = Pipeline(cfg, 'auto', 0.5, app.logger, app.driver,
+                                mask_source=None)
+    else:
+        app.scene = PigScene(scenario='weak_uniform', seed=20261223)
+        app.scene.set_daylight(daylight_lux(20.0) * 0.6)
+        app.mask_source = SceneMaskSource(app.rng, app.scene)
+        app.pipeline = Pipeline(cfg, 'auto', 0.5, app.logger, app.driver,
+                                mask_source=app.mask_source)
     return app
 
 
@@ -646,7 +978,8 @@ def _selftest_slider_guards():
 
 def run_selftest():
     """Прогон без окна: адаптация к времени суток, движение, ускорение,
-    гарды ползунка."""
+    гарды ползунка, демо-вольер с движущейся камерой, оверлей E-меток,
+    реальный режим с моками (SerialMock + FrameSourceMock)."""
     cfg = load_config(config_path())
     cfg['source']['fps'] = FPS_SIM
     ok = True
@@ -705,6 +1038,118 @@ def run_selftest():
         ok = False
     # гарды ползунка времени
     _selftest_slider_guards()
+
+    # ---- демо-вольер: 12 свиней, движущаяся камера, окно 640x480
+    pen = BigPenScene(seed=20261223)
+    frame = pen.render(0.3)
+    assert frame.shape == (480, 640, 3) and frame.dtype == np.uint8
+    assert len(pen.pigs) == 12 and len(pen.gt_masks) == 12
+    r0 = pen.camera_rect()
+    for _ in range(30):
+        pen.step_motion(CYCLE_MS / 1000.0)
+    r1 = pen.camera_rect()
+    print('вольер: камера %s -> %s за 30 тактов' % (r0, r1))
+    if r1 == r0:
+        ok = False
+    e_pen0 = pen.illuminance_in_masks(0.0)
+    e_pen7 = pen.illuminance_in_masks(0.7)
+    for key in e_pen0:
+        if not (e_pen7[key] > e_pen0[key]):
+            ok = False
+    fmasks = pen.frame_masks()
+    if not fmasks or any(not (0 <= m['bbox'][0] < 640 and 0 <= m['bbox'][3] < 480)
+                         for m in fmasks):
+        ok = False
+    print('вольер: масок в окне %d/%d, E растёт с u, рамки в пределах кадра'
+          % (len(fmasks), len(pen.pigs)))
+
+    # ---- оверлей: пороги цветов и метки «E=XX лк» на масках
+    assert illum_color_lx(45.0) == ILLUM_COLORS['good']
+    assert illum_color_lx(30.0) == ILLUM_COLORS['warn']
+    assert illum_color_lx(12.0) == ILLUM_COLORS['low']
+    assert illum_color_lx(None) == '#ffffff'
+    e_est = estimate_e_from_y50(128.0)
+    assert e_est is not None and illum_color_lx(e_est) == ILLUM_COLORS['good']
+    assert estimate_e_from_y50(None) is None
+    assert estimate_e_from_y50(30.0) < ILLUM_WARN_LX
+    pen.set_daylight(150.0)
+    app_big = _headless_app(cfg)
+    app_big.scene = pen
+    app_big.mask_source = SceneMaskSource(app_big.rng, pen)
+    app_big.pipeline = Pipeline(cfg, 'auto', 0.5, app_big.logger, app_big.driver,
+                                mask_source=app_big.mask_source)
+    rec_big = None
+    for k in range(20):
+        u_now = app_big.pipeline.ramper.current()
+        app_big.mask_source.u_lit = u_now
+        frm = pen.render(u_now)
+        rec_big = app_big.pipeline.step(frm, '2026-12-24T00:00:00', 'big_%03d' % k, u_lit=u_now)
+    e_means = pen.illuminance_in_masks(rec_big['u_actual'])
+    lit = [m for m in rec_big['masks'] if m['id'] in e_means and e_means[m['id']] >= 25.0]
+    print('оверлей: обнаружено масок %d, освещённых ≥ 25 лк — %d, метки E заданы для всех'
+          % (len(rec_big['masks']), len(lit)))
+    if not rec_big['masks']:
+        ok = False
+
+    # ---- реальный режим с моками (без железа): SerialMock + FrameSourceMock
+    cfg_real = load_config(config_path())
+    cfg_real['source']['fps'] = FPS_SIM
+    mock_ser = SerialMock()
+    real_drv = EffiluxSerialDriver(cfg_real['light'].get('serial', {}),
+                                   log_callback=None,
+                                   serial_factory=lambda **kw: mock_ser)
+    tmp_scene = PigScene('weak_uniform', seed=20261223)
+    tmp_scene.set_daylight(100.0)
+    cam_frame = tmp_scene.render(0.4)
+    cam_mock = MockFrameSource(cam_frame, pattern=[True, True, False, True])
+    app_real = _headless_app(cfg_real, real=True, cam_source=cam_mock, driver=real_drv)
+    recs = []
+    for _ in range(8):
+        rec, _u = app_real._real_tick(CYCLE_MS / 1000.0)
+        recs.append(rec)
+    lost = [r for r in recs if 'stats' not in r]
+    assert len(lost) == 2, 'ожидалось 2 потерянных кадра (паттерн мока)'
+    assert app_real.no_frame_since is None, 'после кадра счётчик нет-кадров сброшен'
+    st = real_drv.get_state()
+    assert st['watchdog'] == 'связь OK', st
+    assert mock_ser.written and mock_ser.written[-1].startswith(b'U'), mock_ser.written[-1]
+    # обрыв порта: драйвер не падает, watchdog «потеряна»
+    broken = SerialMock(fail_after=1)
+    drv2 = EffiluxSerialDriver({'port': 'COM9'}, serial_factory=lambda **kw: broken)
+    assert drv2.set_intensity(0.5).get('sent') is True
+    rec2 = drv2.set_intensity(0.6)
+    assert rec2.get('sent') is False and drv2.get_state()['watchdog'] == 'потеряна'
+    # отвалившаяся камера: такт не падает, счётчик «нет кадров» растёт
+    class BrokenSource:
+        skipped = 0
+
+        def read(self):
+            raise OSError('камера отвалилась (тест)')
+
+    app_broken = _headless_app(cfg_real, real=True, cam_source=BrokenSource(),
+                               driver=real_drv)
+    rb, _u = app_broken._real_tick(CYCLE_MS / 1000.0)
+    assert 'stats' not in rb and app_broken.no_frame_since is not None
+    # RTSP без opencv: понятное русское сообщение со способом установки
+    if not HAVE_SERIAL:
+        stub_drv = EffiluxSerialDriver({'port': '/dev/ttyUSB0'})
+        assert 'заглушка' in stub_drv.get_state()['watchdog']
+        assert stub_drv.set_intensity(0.4)['sent'] is False
+        print('pyserial отсутствует: EffiluxSerialDriver в режиме заглушки с предупреждением — OK')
+    cv2_avail = True
+    try:
+        import cv2  # noqa
+    except ImportError:
+        cv2_avail = False
+    if not cv2_avail:
+        try:
+            RtspSource('rtsp://127.0.0.1:8554/agromonitor')
+            ok = False
+        except FrameSourceError as exc:
+            assert 'pip install opencv-python-headless' in str(exc), str(exc)
+            print('реальный режим: RTSP без opencv -> сообщение «pip install opencv-python-headless» OK')
+    print('реальный режим (моки): SerialMock + FrameSourceMock, обрыв порта и камеры, watchdog — OK')
+
     print('GUI SELF-TEST OK' if ok else 'GUI SELF-TEST FAIL')
     return 0 if ok else 1
 

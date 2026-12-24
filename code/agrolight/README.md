@@ -17,15 +17,15 @@
 | Модуль | Назначение |
 |---|---|
 | `config.py`, `config.yaml` | конфигурация (YAML; PyYAML опционален — есть встроенный разбор) |
-| `camera.py` | источники кадров: каталог PNG (без OpenCV), RTSP и видео (требуют opencv-python; понятная ошибка при отсутствии) |
+| `camera.py` | источники кадров: каталог PNG (без OpenCV), RTSP и видео (opencv-python-headless; переподключение каждые 2 с, счётчик пропусков), `MockFrameSource` для тестов |
 | `masks.py` | источники масок: синтетический (стенд), файлы JSON, внешний процесс (YOLO11) |
 | `analyzer.py` | Y=0.299R+0.587G+0.114B; Y10/Y50/Y90, контраст, f_sat (≥250), f_dark (≤10), резкость (лапласиан), суббаллы и Qi (блок 7) |
 | `controller.py` | модель E=a+m·u, интервалы, пересечение/максимизация n_good (блок 8), гистерезис, EWMA/МНК-оценки, ограничение скорости, watchdog |
 | `transition.py` | рампы: линейная, косинусная, кубическая, квинтическая (по умолчанию), экспоненциальная (блок 9) |
-| `light.py` | драйверы: `SimLight` (модель), `ModbusStub` (кадр 0x06/40001, uint16=round(u·1000), CRC16, без порта), `SerialStub` (UART) |
+| `light.py` | драйверы: `SimLight` (модель), `ModbusStub`, `SerialStub`, `EffiluxSerialDriver` — реальный USB-Serial (pyserial): кадр `U<value>\r\n`, ответ `OK u=…` (таймаут 0,1 с), автопереподключение каждые 2 с, watchdog «связь OK/потеряна»; без pyserial — заглушка с предупреждением; `SerialMock` для тестов |
 | `logger.py` | журнал CSV, разделитель ';' (ТЗ 4.2) |
 | `main.py` | CLI: режим, интенсивность, пределы, источник, цикл управления, `--self-test` |
-| `simulator.py` | генератор синтетических сцен: пол-бетон, 5 свиней, ограждения с бликами, окно; 2 фоновых сценария; cos⁴-профиль кольцевого светильника (k=0.1187 лк/лм) |
+| `simulator.py` | синтетические сцены: стенд 640×480 (5 свиней, 2 сценария) и `BigPenScene` — вольер 24×12 м (2400×1200 px), 12 свиней, движущаяся камера (змейка, ~4 см/с, период виляния 60 с), вырез окна 640×480, `camera_rect()` |
 | `demo_run.py` | 4 серии × 60 кадров: TP/FP/FN (IoU≥0.5, 1-1), `frame_data.csv` (шаблон 04), `summary.csv`, журналы, рисунок `fig_control_series.png` |
 | `make_figures.py` | рисунки отчёта: 3D-схема, архитектура, макет GUI, сцена, рампы |
 
@@ -34,14 +34,18 @@
 ```bash
 cd AgroMonitor_lighting_study/code
 ../../.venv/bin/python -m agrolight.main --self-test   # самопроверка модулей
+../../.venv/bin/python agrolight/gui.py --selftest   # GUI: демо-вольер, оверлей, реальный режим с моками
+../../.venv/bin/python agrolight/gui.py --bench      # бенчмарк такта без окна
 ../../.venv/bin/python -m agrolight.demo_run          # демонстрационные серии
 ../../.venv/bin/python -m agrolight.main --mode manual --intensity 0.5 --source frames --frames-dir ../../experiments/demo/frames/s1_weak_const --frames 10
 ../../.venv/bin/python -m agrolight.main --mode auto --source frames --frames-dir ../../experiments/demo/frames/s1_weak_const --frames 10 --u-min 0 --u-max 0.8
 ../../.venv/bin/python -m agrolight.make_figures      # рисунки отчёта
 ```
 
-Зависимости: Python 3.9+, numpy, scipy, pandas, matplotlib; PyYAML — опционально,
-opencv-python-headless — опционально (только для RTSP/видео).
+Зависимости: Python 3.9+, numpy, scipy, pandas, matplotlib, opencv-python-headless
+(для RTSP/видео), pyserial (для светильника Effilux); PyYAML — опционально.
+Все опциональные импорты защищены try/except: без cv2/pyserial приложение
+работает с понятными предупреждениями в статусе.
 
 ## Выходные данные демонстрации (experiments/demo/)
 
@@ -52,3 +56,25 @@ opencv-python-headless — опционально (только для RTSP/ви
 - `summary.csv` — сводка точности/полноты/F1 и энергии по сериям.
 
 Подробная инструкция — `../../report/appendix/instrukciya.md`.
+## Единое GUI: демо-режим и реальный режим (code/agrolight/gui.py)
+
+Одно окно с переключателем «Демо-режим» (Checkbutton вверху панели):
+
+- **ВКЛ — демо**: синтетическая сцена (стенд 640×480: равномерный свет /
+  окно с тенью) либо **вольер 24×12 м** — 12 свиней на карте 2400×1200 px
+  (1 см/пикс), камера скользит по маршруту-змейке (период виляния 60 с,
+  ~4 см/с), статус «ДЕМО: вольер 24×12 м, камера в точке (x, y) м»;
+- **ВЫКЛ — реальный режим**: RTSP-камера (`camera.rtsp_url`, cv2) +
+  светильник Effilux через ESP32/USB-Serial (`light.driver: effilux`,
+  pyserial), статус «РЕАЛ: RTSP …».
+
+Оверлей подсветки на свиней: контур каждой маски цветом по освещённости
+(зелёный ≥ 40 лк, жёлтый 25–40, красный < 25) и метка «E=XX лк»; легенда
+в углу кадра. В реальном режиме E оценивается по яркости маски
+(модель камеры блока 2), без люксметра.
+
+Надёжность: каждый такт в try/except (ошибка — в журнал, цикл продолжает),
+журнал `logs/app.log` (datetime + уровень) в дополнение к CSV, счётчик
+«нет кадров N с», автопереподключение камеры (2 с) и порта (2 с),
+watchdog «свет: связь OK / потеряна» — приложение не падает при пропадании
+USB/сети.

@@ -7,7 +7,7 @@
 ## Ключевые результаты (для сдачи по ТЗ)
 
 - **Отчёт**: Отчет_НТО_АгроМонитор_43-26-НЦМУ.docx (80 страниц) и .pdf; исходный Markdown — report/ и report_final.md.
-- **ПО**: code/agrolight/ — Python-модуль v0.1.0-20261223 (ручной/автоматический режим, пределы, журнал, плавные рампы, заглушки Modbus/UART, симулятор); самопроверка из каталога code/: ../.venv/bin/python -m agrolight.main --self-test.
+- **ПО**: code/agrolight/ — Python-модуль v0.1.0-20261223 (ручной/автоматический режим, пределы, журнал, плавные рампы) + единое GUI `code/agrolight/gui.py`: демо-режим (стенд и вольер 24×12 м с движущейся камерой) и реальный режим (RTSP + Effilux/ESP32) в одном окне с переключателем; самопроверки: `../.venv/bin/python -m agrolight.main --self-test` и `../.venv/bin/python agrolight/gui.py --selftest` (из каталога code/).
 - **Протокол испытаний**: report/appendix/protokol.md (по шаблону 03; имитационный прогон).
 - **Покадровые данные**: experiments/demo/frame_data.csv (240 строк, формат шаблона 04) + summary.csv + кадры/разметка/обнаружения/журналы.
 - **Акт сдачи-приёмки (шаблон)**: Акт_сдачи_приемки_43-26-НЦМУ.docx.
@@ -61,7 +61,8 @@ cd .. && .venv/bin/python code/merge_report.py && /Users/akim/.dsh/dsh-runtimes/
 
 Workflow собирает на каждом push тега v*:
 - Windows: AgroMonitorLighting.exe (артефакт AgroLight-win64.zip);
-- macOS: AgroMonitorLighting.app внутри AgroLight-macos.dmg.
+- macOS: AgroMonitorLighting.app внутри AgroLight-macos.dmg;
+- Linux arm64 (Raspberry Pi 5): исполняемый файл AgroMonitorLighting (артефакт AgroLight-linux-arm64.tar.gz, задача build-linux-arm64 на ubuntu-24.04-arm).
 
 ### Подключение вашего GitHub
 
@@ -78,5 +79,6 @@ git tag v0.1.0 && git push origin v0.1.0
 Запуск готовых приложений:
 - Windows: распаковать zip, запустить AgroMonitorLighting.exe (SmartScreen может предупредить — «Подробнее -> Выполнить в любом случае»).
 - macOS: открыть dmg, перетащить AgroMonitorLighting.app в Applications; при первом запуске правый клик по приложению -> «Открыть» (приложение без подписи Apple).
+- Raspberry Pi 5 (Ubuntu 24.04, 64-бит): распаковать AgroLight-linux-arm64.tar.gz, запустить ./AgroMonitorLighting (нужна графическая сессия с Tk; для реального режима — камера по `camera.rtsp_url` и порт `/dev/ttyUSB0`).
 
 В демо-окне: выбор сценария (слабое равномерное / неравномерное освещение), ручной/автоматический режим, пределы регулирования, шаг/цикл, плавное гашение, метрики и журнал. Сцена синтетическая — реальное оборудование не требуется.

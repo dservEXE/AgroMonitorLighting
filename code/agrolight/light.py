@@ -13,7 +13,16 @@
   SerialStub — текстовый кадр U<value>\r\n для последовательного UART.
 '''
 
+import time
+
 import numpy as np
+
+try:
+    import serial  # type: ignore
+    HAVE_SERIAL = True
+except ImportError:
+    serial = None
+    HAVE_SERIAL = False
 
 
 class LightDriver:
@@ -151,22 +160,168 @@ class SerialStub(LightDriver):
                 'note': 'заглушка без реального порта'}
 
 
-class EffiluxSerialDriver(SerialStub):
-    '''Драйвер подсветки Effilux EFFI-RING: кадр U<value> (value = round(u*1000))
-    по USB-Serial к прошивке ESP32 (code/esp32_firmware/). Прошивка преобразует
-    уровень в аналоговое напряжение 0–24 В на входе TRIG светильника и выполняет
-    плавный переход (квинтика) и сторожевой сход к нулю при потере связи.
-    В стендовом режиме порт не открывается (заглушка), как у SerialStub.'''
+class SerialMock:
+    '''Фальшивый последовательный порт для тестов драйвера без железа.
 
-    def __init__(self, cfg, log_callback=None):
-        super().__init__(cfg, log_callback=log_callback)
+    На кадр U<value>\r\n отвечает 'OK u=<value>\r\n'; после fail_after
+    записей начинает выбрасывать OSError (имитация обрыва USB).'''
+
+    def __init__(self, fail_after=None):
+        self.written = []
+        self.fail_after = fail_after
+        self.writes = 0
+        self.closed = False
+
+    def write(self, data):
+        self.writes += 1
+        if self.fail_after is not None and self.writes > self.fail_after:
+            raise OSError('порт потерян (mock)')
+        self.written.append(bytes(data))
+
+    def flush(self):
+        pass
+
+    def readline(self):
+        if self.fail_after is not None and self.writes > self.fail_after:
+            raise OSError('порт потерян (mock)')
+        last = self.written[-1].decode('ascii', 'ignore') if self.written else ''
+        val = last.strip().lstrip('U') or '0'
+        return ('OK u=%s\r\n' % val).encode('ascii')
+
+    def close(self):
+        self.closed = True
+
+    @property
+    def in_waiting(self):
+        return 0
+
+
+class EffiluxSerialDriver(LightDriver):
+    '''Реальный драйвер подсветки Effilux EFFI-RING через ESP32/USB-Serial.
+
+    Протокол: команда 'U<value>\r\n' (value = round(u*scale), scale по
+    умолчанию 1000), ответ 'OK u=<value>' с таймаутом 0,1 с. Порт
+    открывается через pyserial; при обрыве связи — автоматическое
+    переподключение каждые 2 с; каждая команда и ответ журналируются.
+    При отсутствии pyserial драйвер работает заглушкой с предупреждением.
+    Ошибки порта не выбрасываются — фиксируются в состоянии (watchdog).'''
+
+    RETRY_S = 2.0
+
+    def __init__(self, cfg, log_callback=None, serial_factory=None):
+        self.port_name = cfg.get('port', '/dev/ttyUSB0')
+        self.baudrate = int(cfg.get('baudrate', 115200))
+        self.scale = int(cfg.get('scale', 1000))
+        self.timeout = float(cfg.get('timeout', 0.1))
+        self.log_callback = log_callback
+        self.serial_factory = serial_factory
+        self.ser = None
+        self.u = 0.0
+        self.sent = 0
+        self.errors = 0
+        self.last_response = None
+        self.next_retry = 0.0
+        self.stub_mode = not HAVE_SERIAL and serial_factory is None
+        if self.stub_mode:
+            self._log('WARN', 'pyserial не установлен (pip install pyserial): порт %s не открывается, драйвер в режиме заглушки' % self.port_name)
+        else:
+            self._connect()
+
+    def _log(self, level, message):
+        try:
+            if self.log_callback:
+                self.log_callback({'level': level, 'message': message})
+        except Exception:
+            pass
+
+    def _open(self):
+        if self.serial_factory is not None:
+            return self.serial_factory(port=self.port_name, baudrate=self.baudrate,
+                                       timeout=self.timeout)
+        return serial.Serial(self.port_name, self.baudrate, timeout=self.timeout,
+                             write_timeout=self.timeout)
+
+    def _connect(self):
+        if self.stub_mode or self.ser is not None:
+            return self.ser is not None
+        try:
+            self.ser = self._open()
+            self._log('INFO', 'порт %s открыт (baudrate %d, timeout %.2f с)' % (
+                self.port_name, self.baudrate, self.timeout))
+            return True
+        except Exception as exc:
+            self.ser = None
+            self.next_retry = time.monotonic() + self.RETRY_S
+            self._log('WARN', 'не удалось открыть порт %s: %s (повтор через %.0f с)' % (
+                self.port_name, exc, self.RETRY_S))
+            return False
+
+    def _disconnect(self, exc):
+        if self.ser is not None:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+        self.ser = None
+        self.errors += 1
+        self.next_retry = time.monotonic() + self.RETRY_S
+        self._log('WARN', 'связь с портом %s потеряна: %s (переподключение каждые 2 с)' % (
+            self.port_name, exc))
+
+    def set_intensity(self, u):
+        self.u = float(np.clip(u, 0.0, 1.0))
+        value = int(np.clip(round(self.u * self.scale), 0, 65535))
+        if self.stub_mode:
+            frame = ('U%d\r\n' % value).encode('ascii')
+            return {'driver': 'effilux_serial', 'u': self.u, 'value': value,
+                    'frame_hex': frame.hex(' '), 'sent': False,
+                    'note': 'заглушка: pyserial не установлен, порт %s не открывался' % self.port_name}
+        if self.ser is None:
+            if time.monotonic() >= self.next_retry:
+                self._connect()
+            if self.ser is None:
+                return {'driver': 'effilux_serial', 'u': self.u, 'value': value,
+                        'sent': False,
+                        'note': 'порт недоступен, команда пропущена (переподключение каждые 2 с)'}
+        frame = ('U%d\r\n' % value).encode('ascii')
+        try:
+            self.ser.write(frame)
+            self.ser.flush()
+            reply = self.ser.readline()
+            if isinstance(reply, bytes):
+                reply = reply.decode('ascii', 'ignore')
+            reply = (reply or '').strip()
+            self.sent += 1
+            self.last_response = reply
+            self._log('INFO', '%s -> %s' % (frame.decode('ascii').strip(),
+                                             reply or '(нет ответа)'))
+            return {'driver': 'effilux_serial', 'u': self.u, 'value': value,
+                    'frame_hex': frame.hex(' '), 'response': reply, 'sent': True}
+        except Exception as exc:
+            self._disconnect(exc)
+            return {'driver': 'effilux_serial', 'u': self.u, 'value': value,
+                    'sent': False, 'error': str(exc),
+                    'note': 'связь потеряна, команда не доставлена'}
 
     def get_state(self):
-        st = super().get_state()
-        st['driver'] = 'effilux_serial'
-        st['note'] = 'EFFI-RING через ESP32: TRIG 0-24 В = (1-u)*24 В; заглушка без порта'
-        return st
+        if self.stub_mode:
+            return {'driver': 'effilux_serial', 'connected': False, 'u': self.u,
+                    'sent': self.sent, 'errors': self.errors,
+                    'watchdog': 'заглушка (pyserial не установлен)',
+                    'note': 'EFFI-RING через ESP32: U<value>, scale=%d; заглушка без порта' % self.scale}
+        ok = self.ser is not None
+        return {'driver': 'effilux_serial', 'connected': ok,
+                'port': self.port_name, 'u': self.u, 'sent': self.sent,
+                'errors': self.errors, 'last_response': self.last_response,
+                'watchdog': 'связь OK' if ok else 'потеряна'}
 
+    def close(self):
+        if self.ser is not None:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+        self.ser = None
 
 def make_driver(cfg, log_callback=None):
     '''Создаёт драйвер по конфигурации.'''
@@ -202,5 +357,23 @@ def self_test_light():
     assert s.set_intensity(0.5)['frame_hex'].startswith('55 35 30 30'), s.set_intensity(0.5)['frame_hex']
     sim = SimLight({'k_lx_per_lm': 0.1187, 'luminous_flux_lm': 1000, 'height_m': 2.0})
     assert abs(sim.e_led_max - 118.7) < 1e-9
+    # реальный EffiluxSerialDriver с фальшивым портом (без железа)
+    mock = SerialMock()
+    drv = EffiluxSerialDriver({'port': 'COM9', 'baudrate': 115200, 'scale': 1000},
+                              serial_factory=lambda **kw: mock)
+    rec = drv.set_intensity(0.5)
+    assert rec['value'] == 500 and rec.get('sent') is True, rec
+    assert mock.written[-1] == b'U500\r\n', mock.written[-1]
+    assert 'OK u=500' in rec['response'], rec
+    assert drv.get_state()['watchdog'] == 'связь OK'
+    assert drv.set_intensity(1.0)['value'] == 1000
+    # обрыв порта: драйвер не падает, watchdog «потеряна»
+    broken = SerialMock(fail_after=1)
+    drv2 = EffiluxSerialDriver({'port': 'COM9'}, serial_factory=lambda **kw: broken)
+    assert drv2.set_intensity(0.3).get('sent') is True
+    rec2 = drv2.set_intensity(0.4)
+    assert rec2.get('sent') is False, rec2
+    assert drv2.get_state()['watchdog'] == 'потеряна'
     return {'modbus': '0x10 0x06 40001, u=0.5 -> 500, CRC16 OK',
-            'serial': 'U500 OK', 'sim': 'E_led_max = 118.7 лк OK'}
+            'serial': 'U500 OK', 'sim': 'E_led_max = 118.7 лк OK',
+            'effilux': 'U500 -> OK u=500, обрыв порта -> watchdog «потеряна» OK'}

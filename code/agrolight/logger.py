@@ -7,6 +7,7 @@ qi_min, qi_mean, status, note.
 '''
 
 import csv
+import datetime
 import os
 
 
@@ -50,3 +51,32 @@ class CsvLogger:
 
     def close(self):
         self.fh.close()
+
+class AppLog:
+    '''Текстовый журнал приложения: 'datetime | уровень | сообщение'.
+
+    Дополняет CSV-журнал управления: события соединения камеры и порта,
+    ошибки тактов, смена режимов. Запись никогда не бросает исключений
+    (журнал не должен останавливать приложение).'''
+
+    def __init__(self, path='logs/app.log'):
+        self.path = path
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self.fh = open(path, 'a', encoding='utf-8')
+
+    def log(self, level, message):
+        line = '%s | %-5s | %s' % (datetime.datetime.now().isoformat(timespec='milliseconds'),
+                                   level, message)
+        try:
+            self.fh.write(line + '\n')
+            self.fh.flush()
+        except Exception:
+            pass
+
+    def close(self):
+        try:
+            self.fh.close()
+        except Exception:
+            pass

@@ -234,20 +234,27 @@ def main(argv=None):
     n_max = args.frames
     try:
         while n_max is None or count < n_max:
-            frame, ok = source.read()
             ts = datetime.datetime.now().isoformat(timespec='milliseconds')
             count += 1
-            if not ok:
-                if mode == 'auto':
-                    pipeline.step_lost(ts, 'frame_%03d' % count)
-                    print('[%s] потеря кадра, u=%.4f' % (ts, pipeline.ramper.current()))
-                else:
-                    print('[%s] потеря кадра' % ts)
-                continue
-            rec = pipeline.step(frame, ts, 'frame_%03d' % count)
-            print('[%s] кадр %s: u_cmd=%.4f u_act=%.4f Y50=%.1f f_sat=%.4f n_masks=%d status=%s' % (
-                ts, rec['frame_id'], rec['u_command'], rec['u_actual'],
-                rec['stats']['y50'], rec['stats']['f_sat'], len(rec['feats']), rec['status']))
+            try:
+                frame, ok = source.read()
+            except Exception as exc:
+                print('[%s] ошибка источника кадров: %s' % (ts, exc), file=sys.stderr)
+                frame, ok = None, False
+            try:
+                if not ok:
+                    if mode == 'auto':
+                        pipeline.step_lost(ts, 'frame_%03d' % count)
+                        print('[%s] потеря кадра, u=%.4f' % (ts, pipeline.ramper.current()))
+                    else:
+                        print('[%s] потеря кадра' % ts)
+                    continue
+                rec = pipeline.step(frame, ts, 'frame_%03d' % count)
+                print('[%s] кадр %s: u_cmd=%.4f u_act=%.4f Y50=%.1f f_sat=%.4f n_masks=%d status=%s' % (
+                    ts, rec['frame_id'], rec['u_command'], rec['u_actual'],
+                    rec['stats']['y50'], rec['stats']['f_sat'], len(rec['feats']), rec['status']))
+            except Exception as exc:
+                print('[%s] ошибка такта: %s (цикл продолжается)' % (ts, exc), file=sys.stderr)
     except KeyboardInterrupt:
         print('остановлено оператором')
     finally:
