@@ -29,6 +29,7 @@ jobs:
       - name: Упаковка macOS (app -> dmg)
         if: runner.os == 'macOS'
         run: |
+          codesign --deep --force -s - dist/AgroMonitorLighting.app
           mkdir -p dmg-root
           cp -R dist/AgroMonitorLighting.app dmg-root/
           ln -s /Applications dmg-root/Applications
