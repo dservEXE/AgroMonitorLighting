@@ -151,6 +151,23 @@ class SerialStub(LightDriver):
                 'note': 'заглушка без реального порта'}
 
 
+class EffiluxSerialDriver(SerialStub):
+    '''Драйвер подсветки Effilux EFFI-RING: кадр U<value> (value = round(u*1000))
+    по USB-Serial к прошивке ESP32 (code/esp32_firmware/). Прошивка преобразует
+    уровень в аналоговое напряжение 0–24 В на входе TRIG светильника и выполняет
+    плавный переход (квинтика) и сторожевой сход к нулю при потере связи.
+    В стендовом режиме порт не открывается (заглушка), как у SerialStub.'''
+
+    def __init__(self, cfg, log_callback=None):
+        super().__init__(cfg, log_callback=log_callback)
+
+    def get_state(self):
+        st = super().get_state()
+        st['driver'] = 'effilux_serial'
+        st['note'] = 'EFFI-RING через ESP32: TRIG 0-24 В = (1-u)*24 В; заглушка без порта'
+        return st
+
+
 def make_driver(cfg, log_callback=None):
     '''Создаёт драйвер по конфигурации.'''
     light_cfg = cfg.get('light', {})
@@ -159,6 +176,8 @@ def make_driver(cfg, log_callback=None):
         return ModbusStub(light_cfg.get('modbus', {}), log_callback=log_callback)
     if driver == 'serial':
         return SerialStub(light_cfg.get('serial', {}), log_callback=log_callback)
+    if driver == 'effilux':
+        return EffiluxSerialDriver(light_cfg.get('serial', {}), log_callback=log_callback)
     return SimLight(light_cfg.get('sim', {}))
 
 
