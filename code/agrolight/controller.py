@@ -254,6 +254,10 @@ def self_test_controller():
         ([(0.40, 0.80)] * 3, 0.4000, 3, 'ok_all'),
         ([(0.1111, 0.0667), (0.4167, 0.0667), (0.6667, 0.0667), (0.0, 0.0667)], 0.0, 1, 'partial'),
     ]
+    # регрессия: u_safe ограничивает перебор (замечание рецензента о нарушении инварианта)
+    u_s, n_s, f_s, st_s = solve_intervals([(0.10, 0.20), (0.60, 0.80), (0.65, 0.75)], 0.0, 0.8)
+    assert u_s <= 0.20 + 1e-9, u_s
+    assert n_s == 1 and st_s == 'partial', (n_s, st_s)
     for idx, (intervals, u_exp, n_exp, st_exp) in enumerate(cases, 1):
         u_star, n_good, feasible, status = solve_intervals(intervals, 0.0, 1.0)
         assert abs(u_star - u_exp) < 1e-3, (idx, u_star, u_exp)

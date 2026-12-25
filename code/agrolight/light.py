@@ -145,7 +145,7 @@ class SerialStub(LightDriver):
     def set_intensity(self, u):
         self.u = float(np.clip(u, 0.0, 1.0))
         value = int(np.clip(round(self.u * 1000), 0, 65535))
-        frame = ('U%d\r\n' % value).encode('ascii')
+        frame = ('U%04d\r\n' % value).encode('ascii')
         record = {'u': self.u, 'value': value, 'frame_hex': frame.hex(' '),
                   'note': 'заглушка: кадр UART сформирован, порт %s не открывался' % self.port}
         self.sent.append(record)
@@ -199,12 +199,14 @@ class SerialMock:
 class EffiluxSerialDriver(LightDriver):
     '''Реальный драйвер подсветки Effilux EFFI-RING через ESP32/USB-Serial.
 
-    Протокол: команда 'U<value>\r\n' (value = round(u*scale), scale по
-    умолчанию 1000), ответ 'OK u=<value>' с таймаутом 0,1 с. Порт
-    открывается через pyserial; при обрыве связи — автоматическое
-    переподключение каждые 2 с; каждая команда и ответ журналируются.
-    При отсутствии pyserial драйвер работает заглушкой с предупреждением.
-    Ошибки порта не выбрасываются — фиксируются в состоянии (watchdog).'''
+    Протокол: команда 'U' + 4 десятичные цифры (U0000…U1000, scale 1000)
+    + CR LF; ответ 'OK u=NNNN' с таймаутом 0,1 с подтверждает приём команды
+    и начало перехода (полином пятой степени, 3 с). В светильнике яркость
+    регулируется ШИМ линии +24 В, вход TRIG — дискретный. Порт открывается
+    через pyserial; при обрыве связи — автоматическое переподключение
+    каждые 2 с; каждая команда и ответ журналируются. При отсутствии
+    pyserial драйвер работает заглушкой с предупреждением. Ошибки порта
+    не выбрасываются — фиксируются в состоянии (watchdog).'''
 
     RETRY_S = 2.0
 
@@ -272,7 +274,7 @@ class EffiluxSerialDriver(LightDriver):
         self.u = float(np.clip(u, 0.0, 1.0))
         value = int(np.clip(round(self.u * self.scale), 0, 65535))
         if self.stub_mode:
-            frame = ('U%d\r\n' % value).encode('ascii')
+            frame = ('U%04d\r\n' % value).encode('ascii')
             return {'driver': 'effilux_serial', 'u': self.u, 'value': value,
                     'frame_hex': frame.hex(' '), 'sent': False,
                     'note': 'заглушка: pyserial не установлен, порт %s не открывался' % self.port_name}
@@ -283,7 +285,7 @@ class EffiluxSerialDriver(LightDriver):
                 return {'driver': 'effilux_serial', 'u': self.u, 'value': value,
                         'sent': False,
                         'note': 'порт недоступен, команда пропущена (переподключение каждые 2 с)'}
-        frame = ('U%d\r\n' % value).encode('ascii')
+        frame = ('U%04d\r\n' % value).encode('ascii')
         try:
             self.ser.write(frame)
             self.ser.flush()
@@ -354,7 +356,7 @@ def self_test_light():
     assert d.set_intensity(1.0)['value'] == 1000
     assert d.set_intensity(0.0)['value'] == 0
     s = SerialStub({'port': '/dev/ttyUSB0', 'baudrate': 9600})
-    assert s.set_intensity(0.5)['frame_hex'].startswith('55 35 30 30'), s.set_intensity(0.5)['frame_hex']
+    assert s.set_intensity(0.5)['frame_hex'].startswith('55 30 35 30 30'), s.set_intensity(0.5)['frame_hex']
     sim = SimLight({'k_lx_per_lm': 0.1187, 'luminous_flux_lm': 1000, 'height_m': 2.0})
     assert abs(sim.e_led_max - 118.7) < 1e-9
     # реальный EffiluxSerialDriver с фальшивым портом (без железа)
@@ -363,8 +365,8 @@ def self_test_light():
                               serial_factory=lambda **kw: mock)
     rec = drv.set_intensity(0.5)
     assert rec['value'] == 500 and rec.get('sent') is True, rec
-    assert mock.written[-1] == b'U500\r\n', mock.written[-1]
-    assert 'OK u=500' in rec['response'], rec
+    assert mock.written[-1] == b'U0500\r\n', mock.written[-1]
+    assert 'OK u=0500' in rec['response'], rec
     assert drv.get_state()['watchdog'] == 'связь OK'
     assert drv.set_intensity(1.0)['value'] == 1000
     # обрыв порта: драйвер не падает, watchdog «потеряна»
@@ -375,5 +377,5 @@ def self_test_light():
     assert rec2.get('sent') is False, rec2
     assert drv2.get_state()['watchdog'] == 'потеряна'
     return {'modbus': '0x10 0x06 40001, u=0.5 -> 500, CRC16 OK',
-            'serial': 'U500 OK', 'sim': 'E_led_max = 118.7 лк OK',
-            'effilux': 'U500 -> OK u=500, обрыв порта -> watchdog «потеряна» OK'}
+            'serial': 'U0500 OK', 'sim': 'E_led_max = 118.7 лк OK',
+            'effilux': 'U0500 -> OK u=0500, обрыв порта -> watchdog «потеряна» OK'}

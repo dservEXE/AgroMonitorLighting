@@ -68,7 +68,7 @@ control:
 
 transition:
   profile: quintic          # linear | cosine | cubic | quintic | exponential
-  t_ramp_s: 1.0             # длительность рампы, с
+  t_ramp_s: 3.0             # длительность рампы, с
   dt_s: 0.05                # шаг дискретизации профиля рампы
 
 light:
